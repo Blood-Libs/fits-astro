@@ -1,0 +1,141 @@
+# `fits_astro` — Pure Blood Zero-Alloc NASA FITS 4.0 Astronomical Codec
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/fits-astro@v0.1.0 --name fits_astro` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Clean-room, zero-allocation codec for **NASA FITS 4.0** (Flexible Image Transport System — the
+universal data format of astronomy, used by JWST, HST, Gaia, Rubin/LSST, VLT, ALMA, and VizieR)
+in pure **Blood `v0.0.26`**, inspired by `cds-astro/fitsrs` (`fitsrs 0.4.1`).
+
+Supported FITS 4.0 capabilities:
+
+- **Zero-Alloc Headers & 80-Byte Cards (`header.blood`):**
+  - `@derive(Copy)` streaming views (`FitsView`, `HduIter`, `HduView`, `HeaderView`, `CardIter`, `CardView`) over 2,880-byte logical blocks and 80-byte ASCII keyword records.
+  - Typed values: `Logical` (`T`/`F`), `Int(i64)`, `Float(f64)` (including Fortran `D`/`d` exponents), `String` (`''` quote unescaping and FITS §4.2.1.1 trailing-space trimming), `Complex(f64, f64)`, and `Undefined`.
+  - Full `COMMENT`, `HISTORY`, blank cards, OGIP/FITS 4.0 `CONTINUE` long-string continuation (`get_long_string_into` zero-alloc + `get_string`), and `END` 2,880-byte block alignment.
+  - Typed HDU detection: `Primary` (`SIMPLE = T`), `Image` (`XTENSION='IMAGE   '` / `'IUEIMAGE'`), `BinTable` (`XTENSION='BINTABLE'`), and `AsciiTable` (`XTENSION='TABLE   '`).
+  - Structural keyword extraction: `BITPIX`, `NAXIS`, `NAXIS1..n`, `PCOUNT`, `GCOUNT`, `BSCALE`, `BZERO`, `TFIELDS`, `THEAP`, `EXTEND`, `TFORMn`, `TTYPEn`, `TUNITn`, `TBCOLn`, `CHECKSUM`, and `DATASUM`.
+- **Zero-Copy Image Data (`image.blood`):**
+  - Big-endian streaming & random-access decoders for all six `BITPIX` types (`8`/`u8`, `16`/`i16`, `32`/`i32`, `64`/`i64`, `-32`/`f32`, `-64`/`f64`) via `ImageU8Iter`..`ImageF64Iter` and `ImagePixels`.
+  - Optional `BZERO + BSCALE * raw` physical value scaling and zero-alloc `ImageView.decode_f64_into`.
+- **Zero-Alloc Binary & ASCII Tables (`table.blood`):**
+  - Full `BINTABLE` `TFORMn` support: `L`, `X` (MSB-first bit arrays), `B`, `I`, `J`, `K`, `A`, `E`, `D`, `C` (complex `f32`), `M` (complex `f64`), repeat counts `rT`, and `P`/`Q` 32-bit/64-bit variable-length heap descriptors with checked `THEAP`/`PCOUNT` slicing.
+  - Single-pass zero-alloc `BinTableSchema` (up to 64 columns inline; `parse_schema_vec` up to 999 columns) + `BinTableRowIter` / `BinTableRow`.
+  - Full `TABLE` ASCII Table decoder (`TBCOLn` + `TFORMn` `Aw`, `Iw`, `Fw.d`, `Ew.d`, `Dw.d`) with Fortran `D`/`d` exponents and FITS 4.0 §7.2.5 implied decimal places.
+- **Checksums & Canonical Multi-HDU Writer (`writer.blood`):**
+  - FITS 4.0 §4.4.2.7 32-bit 1's-complement `DATASUM` (`fits_checksum_u32`, `fits_checksum_accumulate`), Seaman/Pence/Rots 16-char ASCII `CHECKSUM` encoder (`encode_checksum_ascii`), and `verify_hdu_datasum` / `verify_hdu_checksum`.
+  - `FitsHeaderBuilder` & `FitsWriter` producing strictly 2,880-byte-aligned multi-HDU FITS 4.0 files (Primary Image, Image Extension, Binary Table, ASCII Table) 100% readable by `fitsrs 0.4.1` and CFITSIO.
+
+Design highlights:
+
+- **Pure & freestanding:** `caps: []`, `0 unsafe`, `0 extern service`, zero external dependencies (`std` only), zero disk/network I/O — runs identically on native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown` (`0` host imports).
+- **Proven zero-allocation reads:** `FitsView`, `HduIter`, `CardIter`, `ImageView`, `BinTableView`, `BinTableRowIter`, `AsciiTableView`, `AsciiTableRowIter`, and checksum verifiers are all `@derive(Copy)` and perform **0 heap allocations** — proven by `@budget(max_heap_allocs: 0)` tests in the Blood BIR VM.
+- **Overflow-safe & fuzz-hardened:** All block alignments, axis products, table dimensions, and heap descriptors use checked `u64` arithmetic with zero traps on arbitrary or mutated bytes.
+
+## Installation
+
+Add `fits_astro` to your `package.blood`:
+
+```blood
+Package {
+    name: "my_astro_pipeline"
+    src: "."
+    deps: [
+        Dep { name: "fits_astro", git: "https://github.com/Blood-Libs/fits-astro", tag: "v0.1.0", caps: [] }
+    ]
+    caps: []
+}
+```
+
+## Quick Start
+
+### Zero-Alloc Multi-HDU FITS Parsing (Images + Binary Tables)
+
+```blood
+let fv: fits_astro.FitsView = fits_astro.FitsView.parse(fits_bytes)?
+let hit: fits_astro.HduIter = fv.hdus()
+loop {
+    let .Some(hdu) = hit.next()? else { break }
+    match hdu.header.kind {
+        .Primary | .Image => {
+            let img: fits_astro.ImageView = fits_astro.ImageView.from_hdu(hdu)?
+            match img.pixels() {
+                .F32(it0) => {
+                    let it: fits_astro.ImageF32Iter = it0
+                    loop {
+                        let .Some(px) = it.next() else { break }
+                        let _ = img.scale_value(px.to_f64())
+                    }
+                }
+                _ => ()
+            }
+        }
+        .BinTable => {
+            let bt: fits_astro.BinTableView = fits_astro.BinTableView.from_hdu(hdu)?
+            let sc: fits_astro.BinTableSchema = bt.parse_schema()?
+            let rit: fits_astro.BinTableRowIter = bt.rows()
+            loop {
+                let .Some(row) = rit.next() else { break }
+                let id: i64 = row.read_i64(sc.get(0u32)?, 0u64)?
+                let name: [u8] = row.read_str_trimmed(sc.get(1u32)?)?
+                let ra: f64 = row.read_f64(sc.get(2u32)?, 0u64)?
+                let _ = (id, name.len(), ra)
+            }
+        }
+        .AsciiTable => {
+            let at: fits_astro.AsciiTableView = fits_astro.AsciiTableView.from_hdu(hdu)?
+            let sc: fits_astro.AsciiTableSchema = at.parse_schema()?
+            let rit: fits_astro.AsciiTableRowIter = at.rows()
+            loop {
+                let .Some(row) = rit.next() else { break }
+                let _ = row.field_trimmed(sc.get(0u32)?)?
+            }
+        }
+    }
+}
+```
+
+### Writing a Multi-HDU FITS 4.0 File with `DATASUM` & `CHECKSUM`
+
+```blood
+let w: fits_astro.FitsWriter = fits_astro.FitsWriter.new()
+
+let hdr: fits_astro.FitsHeaderBuilder = fits_astro.FitsHeaderBuilder.primary(.F32, [64u64, 64u64])?
+hdr.card_logical("EXTEND", true, .Some("FITS extensions follow"))?
+hdr.card_string("OBJECT", "M31 Andromeda", .Some("target"))?
+hdr.card_float("CRVAL1", 10.6847083f64, .Some("RA deg"))?
+hdr.card_float("CRVAL2", 41.2687500f64, .Some("DEC deg"))?
+w.write_image_f32(move hdr, f32_pixels, true)?
+
+let fits_file: Vec<u8> = w.finish()?
+```
+
+## Module Overview
+
+| File | Responsibility |
+|---|---|
+| `error.blood` | Zero-alloc `@derive(Copy, Eq, Show)` `FitsError` taxonomy, FITS 4.0 constants, checked `u64` math, indexed keyword matcher, and Fortran `D`/`d` float/int parsers |
+| `header.blood` | Zero-alloc `FitsView`, `HduIter`, `HduView`, `HeaderView`, `CardIter`, `CardView`, `CardValue`, `FitsStringView`, OGIP `CONTINUE` long strings, and structural keyword extraction |
+| `image.blood` | Zero-copy big-endian `ImageView`, `ImagePixels`, `ImageU8Iter`..`ImageF64Iter`, `BSCALE`/`BZERO` scaling, and zero-alloc `decode_f64_into` |
+| `table.blood` | Zero-alloc `BinTableView`/`BinTableSchema`/`BinTableRowIter`/`BinTableRow` (all `TFORMn` codes + `P`/`Q` heap descriptors) and `AsciiTableView`/`AsciiTableSchema`/`AsciiTableRowIter`/`AsciiTableRow` |
+| `writer.blood` | FITS 4.0 §4.4.2.7 `DATASUM`/`CHECKSUM` (`fits_checksum_u32`, `encode_checksum_ascii`, `verify_hdu_checksum`) and canonical multi-HDU `FitsHeaderBuilder` / `FitsWriter` |
+| `header_image_tests.blood` | Unit tests for cards, Fortran `D`/`d`, complex values, `CONTINUE` long strings, all 6 `BITPIX` types, `BSCALE`/`BZERO`, multi-block headers, unpadded tails, and errors |
+| `table_writer_tests.blood` | Unit tests for all `BINTABLE` `TFORMn` types, `P`/`Q` heap arrays, 70-col wide tables, `TABLE` implied decimals, `DATASUM`/`CHECKSUM`, and writer validation |
+| `property_tests.blood` | `@budget(max_heap_allocs: 0)` proofs across every reader/decoder/checksum path, `std.Tape` round-trip property tests, and zero-trap fuzzing |
+
+## Feature Parity vs Upstream (`cds-astro/fitsrs` `0.4.1`)
+
+| Feature | Status | Notes |
+|---|---|---|
+| 80-byte Cards & Header (`SIMPLE`, `XTENSION`, `END`, `COMMENT`, `HISTORY`, `CONTINUE`) | Full | Zero-alloc `CardIter` & `HeaderView` (`fitsrs` allocates `Vec<Card>` + `IndexMap<String, Value>`) |
+| Complex Header Values `(real, imag)` | Beyond upstream | `fitsrs 0.4.1` returns `Err("Complex values not yet supported")` |
+| Primary & Image Extension (`BITPIX` `8/16/32/64/-32/-64`) | Full | Zero-copy big-endian iterators + random access + `BSCALE`/`BZERO` + `decode_f64_into` |
+| `BINTABLE` (`L/X/B/I/J/K/A/E/D/C/M` + `P`/`Q` heap) | Beyond upstream | Zero-alloc `BinTableRowIter`; spec-compliant `L` (`'T'`/`'F'`/`0x00` vs `fitsrs`'s `byte != 0`) |
+| `TABLE` ASCII Table (`TBCOLn` + `Aw/Iw/Fw.d/Ew.d/Dw.d`) | Beyond upstream | Typed zero-alloc `AsciiTableRowIter` with Fortran `D`/`d` & implied decimals (`fitsrs` exposes raw bytes only) |
+| FITS 4.0 `DATASUM` & `CHECKSUM` (§4.4.2.7) | Beyond upstream | 32-bit 1's-complement sum, ASCII-16 encoder, and HDU verification |
+| Multi-HDU Canonical Writer (`FitsWriter`) | Beyond upstream | `fitsrs 0.4.1` is reader-only; `FitsWriter` writes Primary, Image, BinTable & ASCII Table HDUs |
+
+## License
+
+Licensed under the MIT License (`LICENSE`). See `NOTICE.md` for upstream attributions.

@@ -1,0 +1,778 @@
+/// NASA FITS 4.0 32-bit 1's-complement `DATASUM`/`CHECKSUM` (§4.4.2.7) and canonical
+/// multi-HDU FITS 4.0 writer (`FitsHeaderBuilder`, `FitsWriter`) over `std.bytes.Bytes`.
+///
+/// Produces strictly 2,880-byte-aligned FITS 4.0 files (Primary Image HDU, Image Extension,
+/// Binary Table Extension, ASCII Table Extension) with `0x20` header padding, `0x00` binary
+/// data padding (`0x20` for ASCII Table data per §7.2.4), automatic `''` escaping and OGIP
+/// `CONTINUE` long-string splitting, and optional RFC/FITS 4.0 `DATASUM` + `CHECKSUM` cards.
+namespace fits_astro
+
+// ---------------------------------------------------------------------------
+// FITS 4.0 §4.4.2.7 — 32-bit 1's-Complement DATASUM & CHECKSUM
+// ---------------------------------------------------------------------------
+
+/// Fold a 64-bit accumulator into 32-bit 1's-complement form via end-around carry.
+@inline(always)
+priv fn fold_ones_complement_32(acc0: u64) -> u32 {
+    let acc: u64 = (acc0 & 0xFFFF_FFFFu64) + (acc0 >> 32u64)
+    let acc2: u64 = (acc & 0xFFFF_FFFFu64) + (acc >> 32u64)
+    acc2.to_u32()
+}
+
+/// Incrementally accumulate big-endian 32-bit words of `data` into a FITS 32-bit
+/// 1's-complement checksum (zero-alloc, trailing 1..3 bytes right-padded with `0x00`).
+pub fn fits_checksum_accumulate(sum0: u32, data: [u8]) -> u32 {
+    let acc: u64 = sum0.to_u64()
+    let n: u64 = data.len()
+    let full: u64 = n & (~3u64)
+    let i: u64 = 0u64
+    let batch: u64 = 0u64
+
+    while i < full {
+        let w: u32 = std.bytes.load_u32_be(data, i)
+        acc += w.to_u64()
+        i += 4u64
+        batch += 1u64
+        // Fold periodically so acc never approaches u64 overflow on multi-GB buffers.
+        if batch == 65536u64 {
+            acc = fold_ones_complement_32(acc).to_u64()
+            batch = 0u64
+        }
+    }
+    if full < n {
+        let b0: u32 = data[full].to_u32() << 24u32
+        let b1: u32 = if full + 1u64 < n { data[full + 1u64].to_u32() << 16u32 } else { 0u32 }
+        let b2: u32 = if full + 2u64 < n { data[full + 2u64].to_u32() << 8u32 } else { 0u32 }
+        acc += (b0 | b1 | b2).to_u64()
+    }
+    fold_ones_complement_32(acc)
+}
+
+/// Compute the FITS 4.0 §4.4.2.7 32-bit 1's-complement `DATASUM` of `data` (zero-alloc).
+@inline(always)
+pub fn fits_checksum_u32(data: [u8]) -> u32 {
+    fits_checksum_accumulate(0u32, data)
+}
+
+@inline(always)
+priv fn is_excluded_checksum_char(c: u8) -> bool {
+    (c >= 0x3Au8 && c <= 0x40u8) || (c >= 0x5Bu8 && c <= 0x60u8)
+}
+
+/// Encode a 32-bit 1's-complement checksum value into the canonical 16-byte ASCII
+/// `CHECKSUM` string (FITS 4.0 §4.4.2.7, Seaman/Pence/Rots algorithm, zero-alloc).
+pub fn encode_checksum_ascii(sum: u32) -> [u8; 16] {
+    let ascii: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let shift: u32 = (24u64 - i * 8u64).to_u32()
+        let byte_val: u8 = ((sum >> shift) & 0xFFu32).to_u8()
+        let quot: u8 = (byte_val / 4u8) + 0x30u8
+        let rem: u8 = byte_val % 4u8
+        let ch: [u8; 4] = [quot + rem, quot, quot, quot]
+
+        let check: bool = true
+        while check {
+            check = false
+            let k: u64 = 0u64
+            while k < 4u64 {
+                if is_excluded_checksum_char(ch[k]) || is_excluded_checksum_char(ch[k + 1u64]) {
+                    ch[k] += 1u8
+                    ch[k + 1u64] -= 1u8
+                    check = true
+                }
+                k += 2u64
+            }
+        }
+        let j: u64 = 0u64
+        while j < 4u64 {
+            ascii[j * 4u64 + i] = ch[j]
+            j += 1u64
+        }
+        i += 1u64
+    }
+    // Cyclic 1-byte right shift aligns the 16 chars inside `CHECKSUM= '<16>'` (bytes 11..27).
+    let out: [u8; 16] = [0u8; 16]
+    out[0u64] = ascii[15u64]
+    let m: u64 = 0u64
+    while m < 15u64 {
+        out[m + 1u64] = ascii[m]
+        m += 1u64
+    }
+    out
+}
+
+/// Verify an HDU's declared `DATASUM` keyword against the computed 1's-complement sum
+/// of its 2,880-byte-padded data unit (zero-alloc). Returns `.None` if `DATASUM` is absent.
+pub fn verify_hdu_datasum(hdu: HduView) -> Option<bool> fails { FitsError } {
+    let .Some(expected) = hdu.header.datasum()? else { return .None }
+    let actual: u32 = fits_checksum_u32(hdu.data_padded)
+    .Some(actual == expected)
+}
+
+/// Verify an HDU's full 1's-complement `CHECKSUM` across header + padded data unit (zero-alloc).
+/// Per FITS 4.0 §4.4.2.7, a valid HDU with `CHECKSUM` sums to `0xFFFF_FFFF` (or `0`).
+pub fn verify_hdu_checksum(hdu: HduView) -> bool {
+    let h_sum: u32 = fits_checksum_u32(hdu.header.raw)
+    let total: u32 = fits_checksum_accumulate(h_sum, hdu.data_padded)
+    total == 0xFFFF_FFFFu32 || total == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// FitsHeaderBuilder
+// ---------------------------------------------------------------------------
+
+/// Builder for a FITS 4.0 HDU header (80-byte ASCII cards, automatic `''` escaping
+/// and OGIP `CONTINUE` splitting for long strings).
+pub struct FitsHeaderBuilder {
+    priv cards: std.bytes.Bytes
+    priv is_primary: bool
+}
+
+priv fn validate_keyword(kw: [u8]) -> u64 fails { FitsError } {
+    let n: u64 = kw.len()
+    if n == 0u64 || n > 8u64 {
+        fail .InvalidWriterInput
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = kw[i]
+        let ok: bool = (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 95u8
+        if !ok {
+            fail .InvalidWriterInput
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn push_card_raw(mut dst: std.bytes.Bytes, kw: [u8], indicator: bool, body: [u8], comment: Option<[u8]>) {
+    let start: u64 = dst.len()
+    // Bytes 0..8: keyword padded with spaces.
+    let kn: u64 = if kw.len() < 8u64 { kw.len() } else { 8u64 }
+    dst.push_bytes(kw[0u64..kn])
+    let p: u64 = kn
+    while p < 8u64 {
+        dst.push_byte(0x20u8)
+        p += 1u64
+    }
+    if indicator {
+        dst.push_byte(61u8) // '='
+        dst.push_byte(0x20u8)
+    }
+    let used: u64 = dst.len() - start
+    let cap: u64 = FITS_CARD_SIZE - used
+    let bn: u64 = if body.len() < cap { body.len() } else { cap }
+    dst.push_bytes(body[0u64..bn])
+
+    if comment is .Some(cmt) {
+        let cur: u64 = dst.len() - start
+        if cur + 3u64 < FITS_CARD_SIZE {
+            // Standard FITS comment separator " / " (or pad at least to column 31 if room).
+            while dst.len() - start < 30u64 {
+                dst.push_byte(0x20u8)
+            }
+            if dst.len() - start + 3u64 <= FITS_CARD_SIZE {
+                dst.push_bytes(" / ")
+                let rem: u64 = FITS_CARD_SIZE - (dst.len() - start)
+                let cn: u64 = if cmt.len() < rem { cmt.len() } else { rem }
+                dst.push_bytes(cmt[0u64..cn])
+            }
+        }
+    }
+    while dst.len() - start < FITS_CARD_SIZE {
+        dst.push_byte(0x20u8)
+    }
+}
+
+priv fn push_right_aligned_value(
+    mut dst: std.bytes.Bytes,
+    kw: [u8],
+    val_str: [u8],
+    comment: Option<[u8]>,
+) {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(70u64)
+    if val_str.len() < 20u64 {
+        let pad: u64 = 20u64 - val_str.len()
+        let i: u64 = 0u64
+        while i < pad {
+            body.push_byte(0x20u8)
+            i += 1u64
+        }
+    }
+    body.push_bytes(val_str)
+    push_card_raw(mut dst, kw, true, body.view_of(), comment)
+}
+
+priv fn format_f64_fits(val: f64) -> str fails { FitsError } {
+    // Reject NaN and +/-Infinity (not permitted in FITS ASCII header cards).
+    if val != val || (val - val) != 0.0f64 {
+        fail .InvalidWriterInput
+    }
+    let s: str = ""
+    std.Show.show(val, mut s)
+    let sb: [u8] = s
+    let has_dot_or_exp: bool = false
+    let i: u64 = 0u64
+    while i < sb.len() {
+        let b: u8 = sb[i]
+        if b == 46u8 || b == 101u8 || b == 69u8 {
+            has_dot_or_exp = true
+            break
+        }
+        i += 1u64
+    }
+    if has_dot_or_exp {
+        // Uppercase 'e' -> 'E' for canonical FITS 4.0 formatting.
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sb.len())
+        let j: u64 = 0u64
+        while j < sb.len() {
+            let b: u8 = sb[j]
+            out.push_byte(if b == 101u8 { 69u8 } else { b })
+            j += 1u64
+        }
+        std.bytes.to_str(out.view_of()) ?? "0.0"
+    } else {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sb.len() + 2u64)
+        out.push_bytes(sb)
+        out.push_bytes(".0")
+        std.bytes.to_str(out.view_of()) ?? "0.0"
+    }
+}
+
+/// Format an indexed keyword (`prefix` + 1-based `n`) as an owned `str`.
+priv fn make_indexed_kw_str(prefix: [u8], col_1based: u32) -> str fails { FitsError } {
+    let buf: [u8; 8] = [0u8; 8]
+    let .Some(len) = format_indexed_kw(prefix, col_1based, mut buf) else {
+        fail .InvalidWriterInput
+    }
+    std.bytes.to_str(buf[0u64..len]) ?? ""
+}
+
+/// Start a Primary Image HDU header (`SIMPLE = T`, `BITPIX`, `NAXIS`, `NAXIS1..n`).
+pub fn FitsHeaderBuilder.primary(bitpix: Bitpix, axes: [u64]) -> FitsHeaderBuilder fails { FitsError } {
+    if axes.len() > 999u64 {
+        fail .InvalidWriterInput
+    }
+    let b: FitsHeaderBuilder = FitsHeaderBuilder {
+        cards: std.bytes.Bytes.with_capacity(FITS_BLOCK_SIZE),
+        is_primary: true,
+    }
+    b.card_logical("SIMPLE", true, .Some("conforms to FITS 4.0 standard"))?
+    b.card_int("BITPIX", bitpix.raw(), .Some("array data type"))?
+    b.card_int("NAXIS", axes.len().to_i64(), .Some("number of array dimensions"))?
+    let i: u64 = 0u64
+    while i < axes.len() {
+        let kw: str = make_indexed_kw_str("NAXIS", (i + 1u64).to_u32())?
+        b.card_int(kw, axes[i].to_i64(), .None)?
+        i += 1u64
+    }
+    b
+}
+
+/// Start an Image Extension HDU header (`XTENSION = 'IMAGE   '`, `BITPIX`, `NAXIS`, `NAXIS1..n`, `PCOUNT = 0`, `GCOUNT = 1`).
+pub fn FitsHeaderBuilder.image_ext(bitpix: Bitpix, axes: [u64]) -> FitsHeaderBuilder fails { FitsError } {
+    if axes.len() > 999u64 {
+        fail .InvalidWriterInput
+    }
+    let b: FitsHeaderBuilder = FitsHeaderBuilder {
+        cards: std.bytes.Bytes.with_capacity(FITS_BLOCK_SIZE),
+        is_primary: false,
+    }
+    b.card_string("XTENSION", "IMAGE   ", .Some("image extension"))?
+    b.card_int("BITPIX", bitpix.raw(), .Some("array data type"))?
+    b.card_int("NAXIS", axes.len().to_i64(), .Some("number of array dimensions"))?
+    let i: u64 = 0u64
+    while i < axes.len() {
+        let kw: str = make_indexed_kw_str("NAXIS", (i + 1u64).to_u32())?
+        b.card_int(kw, axes[i].to_i64(), .None)?
+        i += 1u64
+    }
+    b.card_int("PCOUNT", 0i64, .Some("number of parameters"))?
+    b.card_int("GCOUNT", 1i64, .Some("number of groups"))?
+    b
+}
+
+/// Start a Binary Table Extension HDU header (`XTENSION = 'BINTABLE'`, `BITPIX = 8`, `NAXIS = 2`, ...).
+pub fn FitsHeaderBuilder.bintable_ext(
+    row_width: u64,
+    num_rows: u64,
+    pcount: u64,
+    tfields: u32,
+) -> FitsHeaderBuilder fails { FitsError } {
+    if tfields > 999u32 {
+        fail .InvalidWriterInput
+    }
+    let b: FitsHeaderBuilder = FitsHeaderBuilder {
+        cards: std.bytes.Bytes.with_capacity(FITS_BLOCK_SIZE),
+        is_primary: false,
+    }
+    b.card_string("XTENSION", "BINTABLE", .Some("binary table extension"))?
+    b.card_int("BITPIX", 8i64, .Some("8-bit bytes"))?
+    b.card_int("NAXIS", 2i64, .Some("2-dimensional binary table"))?
+    b.card_int("NAXIS1", row_width.to_i64(), .Some("width of table in bytes"))?
+    b.card_int("NAXIS2", num_rows.to_i64(), .Some("number of rows in table"))?
+    b.card_int("PCOUNT", pcount.to_i64(), .Some("size of special data area"))?
+    b.card_int("GCOUNT", 1i64, .Some("one data group"))?
+    b.card_int("TFIELDS", tfields.to_i64(), .Some("number of fields in each row"))?
+    b
+}
+
+/// Start an ASCII Table Extension HDU header (`XTENSION = 'TABLE   '`, `BITPIX = 8`, `NAXIS = 2`, ...).
+pub fn FitsHeaderBuilder.asciitable_ext(
+    row_width: u64,
+    num_rows: u64,
+    tfields: u32,
+) -> FitsHeaderBuilder fails { FitsError } {
+    if tfields > 999u32 {
+        fail .InvalidWriterInput
+    }
+    let b: FitsHeaderBuilder = FitsHeaderBuilder {
+        cards: std.bytes.Bytes.with_capacity(FITS_BLOCK_SIZE),
+        is_primary: false,
+    }
+    b.card_string("XTENSION", "TABLE   ", .Some("ASCII table extension"))?
+    b.card_int("BITPIX", 8i64, .Some("8-bit ASCII characters"))?
+    b.card_int("NAXIS", 2i64, .Some("2-dimensional ASCII table"))?
+    b.card_int("NAXIS1", row_width.to_i64(), .Some("width of table in bytes"))?
+    b.card_int("NAXIS2", num_rows.to_i64(), .Some("number of rows in table"))?
+    b.card_int("PCOUNT", 0i64, .Some("no special data area"))?
+    b.card_int("GCOUNT", 1i64, .Some("one data group"))?
+    b.card_int("TFIELDS", tfields.to_i64(), .Some("number of fields in each row"))?
+    b
+}
+
+/// Append a `Logical` (`T`/`F`) keyword card.
+pub fn FitsHeaderBuilder.card_logical(
+    mut b: FitsHeaderBuilder,
+    kw: str,
+    val: bool,
+    comment: Option<str>,
+) fails { FitsError } {
+    let _ = validate_keyword(kw)?
+    let cmt: Option<[u8]> = match comment { .Some(s) => .Some(s), .None => .None }
+    push_right_aligned_value(mut b.cards, kw, if val { "T" } else { "F" }, cmt)
+}
+
+/// Append an `Int` (`i64`) keyword card.
+pub fn FitsHeaderBuilder.card_int(
+    mut b: FitsHeaderBuilder,
+    kw: str,
+    val: i64,
+    comment: Option<str>,
+) fails { FitsError } {
+    let _ = validate_keyword(kw)?
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    tmp.push_i64(val)
+    let cmt: Option<[u8]> = match comment { .Some(s) => .Some(s), .None => .None }
+    push_right_aligned_value(mut b.cards, kw, tmp.view_of(), cmt)
+}
+
+/// Append a `Float` (`f64`) keyword card (finite values only).
+pub fn FitsHeaderBuilder.card_float(
+    mut b: FitsHeaderBuilder,
+    kw: str,
+    val: f64,
+    comment: Option<str>,
+) fails { FitsError } {
+    let _ = validate_keyword(kw)?
+    let fs: str = format_f64_fits(val)?
+    let cmt: Option<[u8]> = match comment { .Some(s) => .Some(s), .None => .None }
+    push_right_aligned_value(mut b.cards, kw, fs, cmt)
+}
+
+/// Append a `Complex` `(real, imag)` keyword card.
+pub fn FitsHeaderBuilder.card_complex(
+    mut b: FitsHeaderBuilder,
+    kw: str,
+    real: f64,
+    imag: f64,
+    comment: Option<str>,
+) fails { FitsError } {
+    let _ = validate_keyword(kw)?
+    let rs: str = format_f64_fits(real)?
+    let is_str: str = format_f64_fits(imag)?
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rs.len() + is_str.len() + 4u64)
+    body.push_byte(40u8) // '('
+    body.push_bytes(rs)
+    body.push_bytes(", ")
+    body.push_bytes(is_str)
+    body.push_byte(41u8) // ')'
+    let cmt: Option<[u8]> = match comment { .Some(s) => .Some(s), .None => .None }
+    push_card_raw(mut b.cards, kw, true, body.view_of(), cmt)
+}
+
+/// Append a `String` keyword card with automatic `''` escaping and OGIP/FITS 4.0 `CONTINUE`
+/// multi-card splitting whenever the escaped string exceeds 68 bytes.
+pub fn FitsHeaderBuilder.card_string(
+    mut b: FitsHeaderBuilder,
+    kw: str,
+    val: str,
+    comment: Option<str>,
+) fails { FitsError } {
+    let _ = validate_keyword(kw)?
+    let vb: [u8] = val
+    // Escape single quotes `'` -> `''`.
+    let esc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vb.len() + 8u64)
+    let i: u64 = 0u64
+    while i < vb.len() {
+        let ch: u8 = vb[i]
+        if ch < 0x20u8 || ch > 0x7Eu8 {
+            fail .InvalidWriterInput
+        }
+        esc.push_byte(ch)
+        if ch == 39u8 {
+            esc.push_byte(39u8)
+        }
+        i += 1u64
+    }
+    let ev: [u8] = esc.view_of()
+    let cmt: Option<[u8]> = match comment { .Some(s) => .Some(s), .None => .None }
+
+    if ev.len() <= 68u64 {
+        let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ev.len() + 10u64)
+        body.push_byte(39u8)
+        body.push_bytes(ev)
+        // Standard FITS fixed-format string convention pads short values to 8 chars inside quotes.
+        let inner_len: u64 = ev.len()
+        if inner_len > 0u64 && inner_len < 8u64 {
+            let pad: u64 = 8u64 - inner_len
+            let k: u64 = 0u64
+            while k < pad {
+                body.push_byte(0x20u8)
+                k += 1u64
+            }
+        }
+        body.push_byte(39u8)
+        push_card_raw(mut b.cards, kw, true, body.view_of(), cmt)
+        return ()
+    }
+
+    // Long string: split into <= 67-byte chunks with '&' continuation marker (without splitting `''`).
+    let pos: u64 = 0u64
+    let first: bool = true
+    while pos < ev.len() {
+        let rem: u64 = ev.len() - pos
+        let is_last: bool = rem <= 68u64
+        let chunk_len: u64 = if is_last {
+            rem
+        } else {
+            let take: u64 = 67u64
+            // Never split an escaped '' pair across a CONTINUE boundary.
+            if ev[pos + take - 1u64] == 39u8 && ev[pos + take] == 39u8 {
+                let quotes_before: u64 = 0u64
+                let q: u64 = pos + take
+                while q > pos && ev[q - 1u64] == 39u8 {
+                    quotes_before += 1u64
+                    q -= 1u64
+                }
+                if (quotes_before & 1u64) == 1u64 {
+                    take -= 1u64
+                }
+            }
+            take
+        }
+        let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(70u64)
+        body.push_byte(39u8)
+        body.push_bytes(ev[pos..pos + chunk_len])
+        if !is_last {
+            body.push_byte(38u8) // '&'
+        }
+        body.push_byte(39u8)
+        let card_cmt: Option<[u8]> = if is_last { cmt } else { .None }
+        if first {
+            push_card_raw(mut b.cards, kw, true, body.view_of(), card_cmt)
+            first = false
+        } else {
+            // CONTINUE has two spaces in bytes 8..10 (no "= ").
+            let cont_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(72u64)
+            cont_body.push_bytes("  ")
+            cont_body.push_bytes(body.view_of())
+            push_card_raw(mut b.cards, "CONTINUE", false, cont_body.view_of(), card_cmt)
+        }
+        pos += chunk_len
+    }
+}
+
+/// Append a `COMMENT` card.
+pub fn FitsHeaderBuilder.card_comment(mut b: FitsHeaderBuilder, text: str) {
+    push_card_raw(mut b.cards, "COMMENT", false, text, .None)
+}
+
+/// Append a `HISTORY` card.
+pub fn FitsHeaderBuilder.card_history(mut b: FitsHeaderBuilder, text: str) {
+    push_card_raw(mut b.cards, "HISTORY", false, text, .None)
+}
+
+/// Append a blank 80-space card.
+pub fn FitsHeaderBuilder.card_blank(mut b: FitsHeaderBuilder) {
+    push_card_raw(mut b.cards, "", false, "", .None)
+}
+
+/// Append `TFORMn` (and optional `TTYPEn`, `TUNITn`) cards for a 1-based `BINTABLE` column.
+pub fn FitsHeaderBuilder.card_bintable_col(
+    mut b: FitsHeaderBuilder,
+    col_1based: u32,
+    tform: str,
+    ttype: Option<str>,
+    tunit: Option<str>,
+) fails { FitsError } {
+    let tf_kw: str = make_indexed_kw_str("TFORM", col_1based)?
+    b.card_string(tf_kw, tform, .None)?
+    if ttype is .Some(tt) {
+        let tt_kw: str = make_indexed_kw_str("TTYPE", col_1based)?
+        b.card_string(tt_kw, tt, .None)?
+    }
+    if tunit is .Some(tu) {
+        let tu_kw: str = make_indexed_kw_str("TUNIT", col_1based)?
+        b.card_string(tu_kw, tu, .None)?
+    }
+}
+
+/// Append `TBCOLn` and `TFORMn` (and optional `TTYPEn`, `TUNITn`) for a 1-based `TABLE` column.
+pub fn FitsHeaderBuilder.card_asciitable_col(
+    mut b: FitsHeaderBuilder,
+    col_1based: u32,
+    tbcol_1based: u64,
+    tform: str,
+    ttype: Option<str>,
+    tunit: Option<str>,
+) fails { FitsError } {
+    if tbcol_1based == 0u64 {
+        fail .InvalidWriterInput
+    }
+    let bc_kw: str = make_indexed_kw_str("TBCOL", col_1based)?
+    b.card_int(bc_kw, tbcol_1based.to_i64(), .None)?
+    let tf_kw: str = make_indexed_kw_str("TFORM", col_1based)?
+    b.card_string(tf_kw, tform, .None)?
+    if ttype is .Some(tt) {
+        let tt_kw: str = make_indexed_kw_str("TTYPE", col_1based)?
+        b.card_string(tt_kw, tt, .None)?
+    }
+    if tunit is .Some(tu) {
+        let tu_kw: str = make_indexed_kw_str("TUNIT", col_1based)?
+        b.card_string(tu_kw, tu, .None)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FitsWriter (Multi-HDU Canonical Writer)
+// ---------------------------------------------------------------------------
+
+/// Canonical multi-HDU NASA FITS 4.0 file writer emitting 2,880-byte-aligned blocks.
+pub struct FitsWriter {
+    priv out: std.bytes.Bytes
+    priv hdu_count: u64
+}
+
+pub fn FitsWriter.new() -> FitsWriter {
+    FitsWriter {
+        out: std.bytes.Bytes.with_capacity(FITS_BLOCK_SIZE * 2u64),
+        hdu_count: 0u64,
+    }
+}
+
+@inline(always)
+pub fn FitsWriter.hdu_count(w: FitsWriter) -> u64 { w.hdu_count }
+
+/// Write one HDU (header + `END` + `0x20` padding to 2,880 B + data + `data_pad_byte` padding
+/// to 2,880 B), optionally emitting valid FITS 4.0 `DATASUM` and `CHECKSUM` cards.
+pub fn FitsWriter.write_hdu(
+    mut w: FitsWriter,
+    move hdr: FitsHeaderBuilder,
+    data: [u8],
+    data_pad_byte: u8,
+    with_checksums: bool,
+) fails { FitsError } {
+    if w.hdu_count == 0u64 && !hdr.is_primary {
+        fail .InvalidWriterInput
+    }
+    if w.hdu_count > 0u64 && hdr.is_primary {
+        fail .InvalidWriterInput
+    }
+
+    let padded_data_len: u64 = align_up_2880(data.len())?
+    let data_pad_len: u64 = padded_data_len - data.len()
+
+    let datasum_val: u32 = 0u32
+    let checksum_patch_off: u64 = 0u64
+
+    if with_checksums {
+        // Compute padded data 1's-complement sum accurately even when data.len() % 4 != 0.
+        if data_pad_byte == 0u8 {
+            datasum_val = fits_checksum_u32(data)
+        } else {
+            let tmp_pad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(padded_data_len)
+            tmp_pad.push_bytes(data)
+            let p: u64 = 0u64
+            while p < data_pad_len {
+                tmp_pad.push_byte(data_pad_byte)
+                p += 1u64
+            }
+            datasum_val = fits_checksum_u32(tmp_pad.view_of())
+        }
+        let ds_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        ds_buf.push_u64(datasum_val.to_u64())
+        let ds_str: str = std.bytes.to_str(ds_buf.view_of()) ?? "0"
+        hdr.card_string("DATASUM", ds_str, .Some("data unit checksum"))?
+        checksum_patch_off = hdr.cards.len() + 11u64
+        hdr.card_string("CHECKSUM", "0000000000000000", .Some("HDU checksum"))?
+    }
+
+    // Emit END card and pad header to exact multiple of 2,880 bytes with 0x20 spaces.
+    push_card_raw(mut hdr.cards, "END", false, "", .None)
+    let hdr_padded_len: u64 = align_up_2880(hdr.cards.len())?
+    while hdr.cards.len() < hdr_padded_len {
+        hdr.cards.push_byte(0x20u8)
+    }
+
+    if with_checksums {
+        let h_sum: u32 = fits_checksum_u32(hdr.cards.view_of())
+        let total: u32 = fits_checksum_accumulate(h_sum, data)
+        let total_padded: u32 = if data_pad_byte == 0u8 {
+            total
+        } else {
+            let ds_acc: u64 = h_sum.to_u64() + datasum_val.to_u64()
+            fold_ones_complement_32(ds_acc)
+        }
+        let encoded: [u8; 16] = encode_checksum_ascii(~total_padded)
+        let hdr_vec: Vec<u8> = hdr.cards.into_vec()
+        let k: u64 = 0u64
+        while k < 16u64 {
+            hdr_vec[checksum_patch_off + k] = encoded[k]
+            k += 1u64
+        }
+        w.out.push_bytes(hdr_vec.view_of())
+    } else {
+        w.out.push_bytes(hdr.cards.view_of())
+    }
+
+    w.out.push_bytes(data)
+    let p: u64 = 0u64
+    while p < data_pad_len {
+        w.out.push_byte(data_pad_byte)
+        p += 1u64
+    }
+    w.hdu_count += 1u64
+}
+
+/// Write a Binary Table Extension HDU (`0x00` data padding).
+pub fn FitsWriter.write_bintable(
+    mut w: FitsWriter,
+    move hdr: FitsHeaderBuilder,
+    table_and_heap_bytes: [u8],
+    with_checksums: bool,
+) fails { FitsError } {
+    w.write_hdu(move hdr, table_and_heap_bytes, 0x00u8, with_checksums)?
+}
+
+/// Write an ASCII Table Extension HDU (`0x20` ASCII space data padding per FITS 4.0 §7.2.4).
+pub fn FitsWriter.write_asciitable(
+    mut w: FitsWriter,
+    move hdr: FitsHeaderBuilder,
+    ascii_rows_bytes: [u8],
+    with_checksums: bool,
+) fails { FitsError } {
+    w.write_hdu(move hdr, ascii_rows_bytes, 0x20u8, with_checksums)?
+}
+
+/// Write an Image HDU (Primary or Image Extension) from `u8` pixels (`BITPIX = 8`).
+pub fn FitsWriter.write_image_u8(
+    mut w: FitsWriter,
+    move hdr: FitsHeaderBuilder,
+    pixels: [u8],
+    with_checksums: bool,
+) fails { FitsError } {
+    w.write_hdu(move hdr, pixels, 0x00u8, with_checksums)?
+}
+
+/// Write an Image HDU from `i16` pixels in big-endian (`BITPIX = 16`).
+pub fn FitsWriter.write_image_i16(
+    mut w: FitsWriter,
+    move hdr: FitsHeaderBuilder,
+    pixels: [i16],
+    with_checksums: bool,
+) fails { FitsError } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pixels.len() * 2u64)
+    let i: u64 = 0u64
+    while i < pixels.len() {
+        raw.push_u16_be(pixels[i].to_u16())
+        i += 1u64
+    }
+    w.write_hdu(move hdr, raw.view_of(), 0x00u8, with_checksums)?
+}
+
+/// Write an Image HDU from `i32` pixels in big-endian (`BITPIX = 32`).
+pub fn FitsWriter.write_image_i32(
+    mut w: FitsWriter,
+    move hdr: FitsHeaderBuilder,
+    pixels: [i32],
+    with_checksums: bool,
+) fails { FitsError } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pixels.len() * 4u64)
+    let i: u64 = 0u64
+    while i < pixels.len() {
+        raw.push_u32_be(pixels[i].to_u32())
+        i += 1u64
+    }
+    w.write_hdu(move hdr, raw.view_of(), 0x00u8, with_checksums)?
+}
+
+/// Write an Image HDU from `i64` pixels in big-endian (`BITPIX = 64`).
+pub fn FitsWriter.write_image_i64(
+    mut w: FitsWriter,
+    move hdr: FitsHeaderBuilder,
+    pixels: [i64],
+    with_checksums: bool,
+) fails { FitsError } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pixels.len() * 8u64)
+    let i: u64 = 0u64
+    while i < pixels.len() {
+        raw.push_u64_be(pixels[i].to_u64())
+        i += 1u64
+    }
+    w.write_hdu(move hdr, raw.view_of(), 0x00u8, with_checksums)?
+}
+
+/// Write an Image HDU from IEEE 754 `f32` pixels in big-endian (`BITPIX = -32`).
+pub fn FitsWriter.write_image_f32(
+    mut w: FitsWriter,
+    move hdr: FitsHeaderBuilder,
+    pixels: [f32],
+    with_checksums: bool,
+) fails { FitsError } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pixels.len() * 4u64)
+    let i: u64 = 0u64
+    while i < pixels.len() {
+        raw.push_u32_be(pixels[i].to_bits())
+        i += 1u64
+    }
+    w.write_hdu(move hdr, raw.view_of(), 0x00u8, with_checksums)?
+}
+
+/// Write an Image HDU from IEEE 754 `f64` pixels in big-endian (`BITPIX = -64`).
+pub fn FitsWriter.write_image_f64(
+    mut w: FitsWriter,
+    move hdr: FitsHeaderBuilder,
+    pixels: [f64],
+    with_checksums: bool,
+) fails { FitsError } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pixels.len() * 8u64)
+    let i: u64 = 0u64
+    while i < pixels.len() {
+        raw.push_u64_be(pixels[i].to_bits())
+        i += 1u64
+    }
+    w.write_hdu(move hdr, raw.view_of(), 0x00u8, with_checksums)?
+}
+
+/// Consume the writer and return the complete 2,880-byte-aligned FITS file bytes.
+pub fn FitsWriter.finish(move w: FitsWriter) -> Vec<u8> fails { FitsError } {
+    if w.hdu_count == 0u64 {
+        fail .InvalidWriterInput
+    }
+    w.out.into_vec()
+}

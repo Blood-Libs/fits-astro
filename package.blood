@@ -1,0 +1,18 @@
+/// Pure Blood zero-allocation NASA FITS 4.0 (Flexible Image Transport System) codec:
+/// 2,880-byte block / 80-byte card streaming header parser (`FitsView`, `HduIter`,
+/// `CardIter`, `HeaderView`) with typed values (`Logical`, `Int`, `Float` with Fortran
+/// `D`/`d` exponents, `String` with `''` unescaping and OGIP/FITS 4.0 `CONTINUE` long
+/// strings, `Complex`, `COMMENT`/`HISTORY`/blank), zero-copy big-endian image decoding
+/// for all 6 `BITPIX` types (`8`/`16`/`32`/`64`/`-32`/`-64`) with optional
+/// `BSCALE`/`BZERO` scaling and `decode_f64_into`, zero-alloc Binary Table (`BINTABLE`,
+/// all `TFORMn` codes including `P`/`Q` variable-length heap descriptors) and ASCII Table
+/// (`TABLE`, `TBCOLn`/`TFORMn` `Aw`/`Iw`/`Fw.d`/`Ew.d`/`Dw.d`) row decoders, FITS 32-bit
+/// 1's-complement `DATASUM`/`CHECKSUM`, and canonical multi-HDU `FitsWriter`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "fits_astro"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

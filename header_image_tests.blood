@@ -1,0 +1,541 @@
+/// Comprehensive unit tests for FITS 4.0 cards, headers, CONTINUE long strings,
+/// all 6 BITPIX image decoders, BSCALE/BZERO scaling, multi-HDU traversal, and error paths.
+namespace fits_astro
+
+priv fn make_card80(text: str) -> [u8; 80] {
+    let out: [u8; 80] = [0x20u8; 80]
+    let tb: [u8] = text
+    let n: u64 = if tb.len() < 80u64 { tb.len() } else { 80u64 }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = tb[i]
+        i += 1u64
+    }
+    out
+}
+
+test "parse_card_all_value_types_and_comments" {
+    // Logical T / F
+    let c_t: [u8; 80] = make_card80("SIMPLE  =                    T / standard FITS")
+    let vt: CardView = parse_card(c_t, 0u64)?
+    assert vt.kind is .Value { value: .Logical(true), .. }
+
+    let c_f: [u8; 80] = make_card80("EXTEND  =                    F / no extensions")
+    let vf: CardView = parse_card(c_f, 80u64)?
+    assert vf.kind is .Value { value: .Logical(false), .. }
+
+    // Integer (positive, negative, zero)
+    let c_i: [u8; 80] = make_card80("BITPIX  =                  -32 / IEEE single float")
+    let vi: CardView = parse_card(c_i, 160u64)?
+    assert vi.kind is .Value { value: .Int(-32i64), .. }
+
+    let c_i2: [u8; 80] = make_card80("BIGINT  =  9223372036854775807")
+    let vi2: CardView = parse_card(c_i2, 0u64)?
+    assert vi2.kind is .Value { value: .Int(9223372036854775807i64), .. }
+
+    // Float: decimal, leading dot, trailing dot, E, Fortran D and d
+    let c_f1: [u8; 80] = make_card80("CRVAL1  =        180.125 / deg")
+    let vf1: CardView = parse_card(c_f1, 0u64)?
+    if vf1.kind is .Value { value: .Float(x), .. } {
+        assert x.to_bits() == 180.125f64.to_bits()
+    } else {
+        assert false
+    }
+
+    let c_f2: [u8; 80] = make_card80("LEAD    =               .25")
+    let vf2: CardView = parse_card(c_f2, 0u64)?
+    if vf2.kind is .Value { value: .Float(x), .. } {
+        assert x.to_bits() == 0.25f64.to_bits()
+    } else {
+        assert false
+    }
+
+    let c_f3: [u8; 80] = make_card80("TRAIL   =               42.")
+    let vf3: CardView = parse_card(c_f3, 0u64)?
+    if vf3.kind is .Value { value: .Float(x), .. } {
+        assert x.to_bits() == 42.0f64.to_bits()
+    } else {
+        assert false
+    }
+
+    let c_fd: [u8; 80] = make_card80("CDELT1  =       -1.25D-03 / Fortran D exponent")
+    let vfd: CardView = parse_card(c_fd, 0u64)?
+    if vfd.kind is .Value { value: .Float(x), .. } {
+        assert x.to_bits() == (-0.00125f64).to_bits()
+    } else {
+        assert false
+    }
+
+    let c_fdl: [u8; 80] = make_card80("CDELT2  =       +2.5d+02 / lowercase d")
+    let vfdl: CardView = parse_card(c_fdl, 0u64)?
+    if vfdl.kind is .Value { value: .Float(x), .. } {
+        assert x.to_bits() == 250.0f64.to_bits()
+    } else {
+        assert false
+    }
+
+    // Complex (including Fortran D)
+    let c_cx: [u8; 80] = make_card80("ZVAL    =  (1.5, -2.25D+01) / complex pair")
+    let vcx: CardView = parse_card(c_cx, 0u64)?
+    if vcx.kind is .Value { value: .Complex { real, imag }, .. } {
+        assert real.to_bits() == 1.5f64.to_bits()
+        assert imag.to_bits() == (-22.5f64).to_bits()
+    } else {
+        assert false
+    }
+
+    // Strings: empty, blank-spaces -> single space, trailing trim, escaped '', embedded /
+    let c_s0: [u8; 80] = make_card80("EMPTY   = '' / null string")
+    let vs0: CardView = parse_card(c_s0, 0u64)?
+    if vs0.kind is .Value { value: .String(sv), .. } {
+        assert sv.decoded_len() == 0u64 && sv.eq_bytes("")
+    } else {
+        assert false
+    }
+
+    let c_s1: [u8; 80] = make_card80("SPACE   = '     ' / blank string -> 1 space")
+    let vs1: CardView = parse_card(c_s1, 0u64)?
+    if vs1.kind is .Value { value: .String(sv), .. } {
+        assert sv.decoded_len() == 1u64 && sv.eq_bytes(" ")
+    } else {
+        assert false
+    }
+
+    let c_s2: [u8; 80] = make_card80("QUOTE   = 'O''Brien / Observatory   ' / comment")
+    let vs2: CardView = parse_card(c_s2, 0u64)?
+    if vs2.kind is .Value { value: .String(sv), comment: .Some(cmt), .. } {
+        assert sv.has_escaped_quotes
+        assert sv.eq_bytes("O'Brien / Observatory")
+        assert sv.to_str() == "O'Brien / Observatory"
+        assert slice_eq(cmt, " comment")
+    } else {
+        assert false
+    }
+
+    // COMMENT, HISTORY, Blank, blank-keyword commentary, Undefined value, END
+    let c_cmt: [u8; 80] = make_card80("COMMENT calibrated with Gaia DR3")
+    let vcmt: CardView = parse_card(c_cmt, 0u64)?
+    if vcmt.kind is .Comment { text } {
+        assert slice_eq(text, "calibrated with Gaia DR3")
+    } else {
+        assert false
+    }
+
+    let c_hist: [u8; 80] = make_card80("HISTORY flat-field applied")
+    let vhist: CardView = parse_card(c_hist, 0u64)?
+    if vhist.kind is .History { text } {
+        assert slice_eq(text, "flat-field applied")
+    } else {
+        assert false
+    }
+
+    let c_blk: [u8; 80] = [0x20u8; 80]
+    let vblk: CardView = parse_card(c_blk, 0u64)?
+    assert vblk.kind is .Blank
+
+    let c_bcmt: [u8; 80] = make_card80("        Explanatory blank-keyword note")
+    let vbcmt: CardView = parse_card(c_bcmt, 0u64)?
+    if vbcmt.kind is .Comment { text } {
+        assert slice_eq(text, "Explanatory blank-keyword note")
+    } else {
+        assert false
+    }
+
+    let c_undef: [u8; 80] = make_card80("UNDEF   =                      / empty value")
+    let vundef: CardView = parse_card(c_undef, 0u64)?
+    assert vundef.kind is .Value { value: .Undefined, .. }
+
+    let c_end: [u8; 80] = make_card80("END")
+    let vend: CardView = parse_card(c_end, 0u64)?
+    assert vend.kind is .End
+}
+
+test "continue_long_string_roundtrip_and_edge_cases" {
+    let long_val: str = "NGC 1300 barred spiral galaxy deep-field exposure taken with 'Wide-Field' camera & calibrated against Gaia DR3 astrometric reference catalog (epoch J2016.0)"
+    let trailing_amp: str = "Preserved trailing ampersand &"
+
+    let hdr: FitsHeaderBuilder = FitsHeaderBuilder.primary(.U8, [])?
+    hdr.card_string("LONGSTRN", "OGIP 1.0", .Some("long-string convention"))?
+    hdr.card_string("DESC", long_val, .Some("multi-card long description"))?
+    hdr.card_string("AMPONLY", trailing_amp, .Some("not followed by CONTINUE"))?
+    hdr.card_int("AFTER", 777i64, .None)?
+
+    let w: FitsWriter = FitsWriter.new()
+    w.write_image_u8(move hdr, [], false)?
+    let raw: Vec<u8> = w.finish()?
+    assert raw.len() == FITS_BLOCK_SIZE
+
+    let fv: FitsView = FitsView.parse(raw.view_of())?
+    let ph: HeaderView = fv.primary().header
+    assert ph.get_string("DESC")? == .Some(long_val.clone())
+    assert ph.get_string("AMPONLY")? == .Some(trailing_amp)
+    assert ph.get_int("AFTER")? == .Some(777i64)
+
+    // Zero-alloc get_long_string_into
+    let buf: [u8; 256] = [0u8; 256]
+    let .Some(n) = ph.get_long_string_into("DESC", mut buf)? else { assert false; return () }
+    assert slice_eq(buf[0u64..n], long_val)
+
+    // Verify CONTINUE cards were actually emitted
+    let cont_count: u64 = 0u64
+    let cit: CardIter = ph.cards()
+    loop {
+        let .Some(card) = cit.next()? else { break }
+        if card.kind is .Continue { .. } {
+            cont_count += 1u64
+        }
+    }
+    assert cont_count >= 2u64
+}
+
+test "all_six_bitpix_image_types_roundtrip_and_random_access" {
+    let w: FitsWriter = FitsWriter.new()
+
+    // Primary: BITPIX = -32 (f32, 3x2)
+    let p_f32: [f32; 6] = [-123.5f32, -0.0f32, 0.0f32, 1.25f32, 3.1415927f32, 65536.5f32]
+    let h0: FitsHeaderBuilder = FitsHeaderBuilder.primary(.F32, [3u64, 2u64])?
+    h0.card_logical("EXTEND", true, .None)?
+    w.write_image_f32(move h0, p_f32, true)?
+
+    // Ext 1: BITPIX = 8 (u8, 4x2)
+    let p_u8: [u8; 8] = [0u8, 1u8, 42u8, 127u8, 128u8, 200u8, 254u8, 255u8]
+    let h1: FitsHeaderBuilder = FitsHeaderBuilder.image_ext(.U8, [4u64, 2u64])?
+    w.write_image_u8(move h1, p_u8, true)?
+
+    // Ext 2: BITPIX = 16 (i16, 2x3)
+    let p_i16: [i16; 6] = [-32768i16, -1000i16, -1i16, 0i16, 1234i16, 32767i16]
+    let h2: FitsHeaderBuilder = FitsHeaderBuilder.image_ext(.I16, [2u64, 3u64])?
+    w.write_image_i16(move h2, p_i16, true)?
+
+    // Ext 3: BITPIX = 32 (i32, 4)
+    let p_i32: [i32; 4] = [-2147483648i32, -42i32, 123456789i32, 2147483647i32]
+    let h3: FitsHeaderBuilder = FitsHeaderBuilder.image_ext(.I32, [4u64])?
+    w.write_image_i32(move h3, p_i32, true)?
+
+    // Ext 4: BITPIX = 64 (i64, 3)
+    let p_i64: [i64; 3] = [-9223372036854775807i64, 0i64, 9223372036854775807i64]
+    let h4: FitsHeaderBuilder = FitsHeaderBuilder.image_ext(.I64, [3u64])?
+    w.write_image_i64(move h4, p_i64, true)?
+
+    // Ext 5: BITPIX = -64 (f64, 2x2x2 3D data cube)
+    let p_f64: [f64; 8] = [-1e100f64, -1.5f64, -0.0f64, 0.0f64, 0.125f64, 2.718281828459045f64, 1e-100f64, 1e200f64]
+    let h5: FitsHeaderBuilder = FitsHeaderBuilder.image_ext(.F64, [2u64, 2u64, 2u64])?
+    w.write_image_f64(move h5, p_f64, true)?
+
+    let raw: Vec<u8> = w.finish()?
+    assert (raw.len() % FITS_BLOCK_SIZE) == 0u64
+
+    let fv: FitsView = FitsView.parse(raw.view_of())?
+    assert fv.hdu_count()? == 6u64
+
+    // Check Primary f32
+    let hdu0: HduView = fv.primary()
+    assert hdu0.header.kind == .Primary && hdu0.header.bitpix == .F32
+    assert verify_hdu_datasum(hdu0)? == .Some(true) && verify_hdu_checksum(hdu0)
+    let img0: ImageView = ImageView.from_hdu(hdu0)?
+    let it0: ImageF32Iter = img0.pixels_f32()?
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let .Some(v) = it0.next() else { assert false; return () }
+        assert v.to_bits() == p_f32[i].to_bits()
+        assert it0.get(i)?.to_bits() == p_f32[i].to_bits()
+        i += 1u64
+    }
+    assert it0.next() is .None
+
+    // Check Ext 1 u8
+    let .Some(hdu1) = fv.get_hdu(1u64)? else { assert false; return () }
+    assert hdu1.header.kind == .Image && verify_hdu_checksum(hdu1)
+    let img1: ImageView = ImageView.from_hdu(hdu1)?
+    let it1: ImageU8Iter = img1.pixels_u8()?
+    let j: u64 = 0u64
+    while j < 8u64 {
+        assert it1.next() == .Some(p_u8[j])
+        j += 1u64
+    }
+
+    // Check Ext 2 i16
+    let .Some(hdu2) = fv.get_hdu(2u64)? else { assert false; return () }
+    assert verify_hdu_checksum(hdu2)
+    let img2: ImageView = ImageView.from_hdu(hdu2)?
+    let it2: ImageI16Iter = img2.pixels_i16()?
+    let k: u64 = 0u64
+    while k < 6u64 {
+        assert it2.next() == .Some(p_i16[k])
+        k += 1u64
+    }
+
+    // Check Ext 3 i32
+    let .Some(hdu3) = fv.get_hdu(3u64)? else { assert false; return () }
+    assert verify_hdu_checksum(hdu3)
+    let img3: ImageView = ImageView.from_hdu(hdu3)?
+    let it3: ImageI32Iter = img3.pixels_i32()?
+    let m: u64 = 0u64
+    while m < 4u64 {
+        assert it3.next() == .Some(p_i32[m])
+        m += 1u64
+    }
+
+    // Check Ext 4 i64
+    let .Some(hdu4) = fv.get_hdu(4u64)? else { assert false; return () }
+    assert verify_hdu_checksum(hdu4)
+    let img4: ImageView = ImageView.from_hdu(hdu4)?
+    let it4: ImageI64Iter = img4.pixels_i64()?
+    assert it4.next() == .Some(p_i64[0u64])
+    assert it4.next() == .Some(p_i64[1u64])
+    assert it4.next() == .Some(p_i64[2u64])
+
+    // Check Ext 5 f64 3D cube
+    let .Some(hdu5) = fv.get_hdu(5u64)? else { assert false; return () }
+    assert verify_hdu_checksum(hdu5)
+    assert hdu5.header.naxis == 3u32
+    assert hdu5.header.axis_len(0u32)? == 2u64
+    assert hdu5.header.axis_len(1u32)? == 2u64
+    assert hdu5.header.axis_len(2u32)? == 2u64
+    let img5: ImageView = ImageView.from_hdu(hdu5)?
+    let it5: ImageF64Iter = img5.pixels_f64()?
+    let q: u64 = 0u64
+    while q < 8u64 {
+        let .Some(v) = it5.next() else { assert false; return () }
+        assert v.to_bits() == p_f64[q].to_bits()
+        q += 1u64
+    }
+}
+
+test "image_bscale_bzero_and_decode_f64_into" {
+    // Classic FITS unsigned-16 representation: BITPIX=16, BZERO=32768.0, BSCALE=1.0
+    let raw_i16: [i16; 4] = [-32768i16, -1i16, 0i16, 32767i16]
+    let h: FitsHeaderBuilder = FitsHeaderBuilder.primary(.I16, [4u64])?
+    h.card_float("BSCALE", 1.0f64, .None)?
+    h.card_float("BZERO", 32768.0f64, .None)?
+
+    let w: FitsWriter = FitsWriter.new()
+    w.write_image_i16(move h, raw_i16, false)?
+    let bytes: Vec<u8> = w.finish()?
+
+    let fv: FitsView = FitsView.parse(bytes.view_of())?
+    let img: ImageView = ImageView.from_hdu(fv.primary())?
+    assert img.has_scaling()
+    assert img.bscale() == 1.0f64 && img.bzero() == 32768.0f64
+
+    let scaled: [f64; 4] = [0.0f64; 4]
+    let n: u64 = img.decode_f64_into(mut scaled, true)?
+    assert n == 4u64
+    assert scaled[0u64] == 0.0f64
+    assert scaled[1u64] == 32767.0f64
+    assert scaled[2u64] == 32768.0f64
+    assert scaled[3u64] == 65535.0f64
+
+    let unscaled: [f64; 4] = [0.0f64; 4]
+    let n2: u64 = img.decode_f64_into(mut unscaled, false)?
+    assert n2 == 4u64 && unscaled[0u64] == -32768.0f64 && unscaled[3u64] == 32767.0f64
+
+    // Output buffer too small -> FitsError.OutputBufferTooSmall
+    let small: [f64; 2] = [0.0f64; 2]
+    let got_small_err: bool = {
+        let _ = img.decode_f64_into(mut small, true)?
+        false
+    } catch {
+        FitsError.OutputBufferTooSmall { needed: 4u64, available: 2u64 } => true,
+        e => fail e,
+    }
+    assert got_small_err
+}
+
+test "header_error_rejection_cases" {
+    // 1. Empty / truncated buffer
+    let e1: bool = {
+        let _ = FitsView.parse([])?
+        false
+    } catch {
+        FitsError.Truncated { .. } => true,
+        e => fail e,
+    }
+    assert e1
+
+    // 2. Missing SIMPLE
+    let bad_simple: [u8; 2880] = [0x20u8; 2880]
+    let c0: [u8; 80] = make_card80("WRONGKW =                    T")
+    let c1: [u8; 80] = make_card80("END")
+    let i: u64 = 0u64
+    while i < 80u64 {
+        bad_simple[i] = c0[i]
+        bad_simple[80u64 + i] = c1[i]
+        i += 1u64
+    }
+    let e2: bool = {
+        let _ = FitsView.parse(bad_simple)?
+        false
+    } catch {
+        FitsError.MissingSimple => true,
+        e => fail e,
+    }
+    assert e2
+
+    // 3. SIMPLE = F
+    let sf: [u8; 2880] = [0x20u8; 2880]
+    let cs0: [u8; 80] = make_card80("SIMPLE  =                    F")
+    let j: u64 = 0u64
+    while j < 80u64 {
+        sf[j] = cs0[j]
+        sf[80u64 + j] = c1[j]
+        j += 1u64
+    }
+    let e3: bool = {
+        let _ = FitsView.parse(sf)?
+        false
+    } catch {
+        FitsError.InvalidSimpleValue => true,
+        e => fail e,
+    }
+    assert e3
+
+    // 4. Missing END card
+    let no_end: [u8; 2880] = [0x20u8; 2880]
+    let ct0: [u8; 80] = make_card80("SIMPLE  =                    T")
+    let ct1: [u8; 80] = make_card80("BITPIX  =                    8")
+    let ct2: [u8; 80] = make_card80("NAXIS   =                    0")
+    let k: u64 = 0u64
+    while k < 80u64 {
+        no_end[k] = ct0[k]
+        no_end[80u64 + k] = ct1[k]
+        no_end[160u64 + k] = ct2[k]
+        k += 1u64
+    }
+    let e4: bool = {
+        let _ = FitsView.parse(no_end)?
+        false
+    } catch {
+        FitsError.MissingEndCard => true,
+        e => fail e,
+    }
+    assert e4
+
+    // 5. Invalid BITPIX = 24
+    let bad_bp: [u8; 2880] = [0x20u8; 2880]
+    let bp1: [u8; 80] = make_card80("BITPIX  =                   24")
+    let m: u64 = 0u64
+    while m < 80u64 {
+        bad_bp[m] = ct0[m]
+        bad_bp[80u64 + m] = bp1[m]
+        bad_bp[160u64 + m] = ct2[m]
+        bad_bp[240u64 + m] = c1[m]
+        m += 1u64
+    }
+    let e5: bool = {
+        let _ = FitsView.parse(bad_bp)?
+        false
+    } catch {
+        FitsError.InvalidBitpix { value: 24i64 } => true,
+        e => fail e,
+    }
+    assert e5
+
+    // 6. Unclosed string quote
+    let bad_q: [u8; 80] = make_card80("OBJECT  = 'Missing closing quote")
+    let e6: bool = {
+        let _ = parse_card(bad_q, 0u64)?
+        false
+    } catch {
+        FitsError.InvalidStringQuote { .. } => true,
+        e => fail e,
+    }
+    assert e6
+
+    // 7. DataOutOfBounds when header claims 100x100 pixels but file has 0 data bytes
+    let oob: [u8; 2880] = [0x20u8; 2880]
+    let oa: [u8; 80] = make_card80("NAXIS   =                    2")
+    let oa1: [u8; 80] = make_card80("NAXIS1  =                  100")
+    let oa2: [u8; 80] = make_card80("NAXIS2  =                  100")
+    let q: u64 = 0u64
+    while q < 80u64 {
+        oob[q] = ct0[q]
+        oob[80u64 + q] = ct1[q]
+        oob[160u64 + q] = oa[q]
+        oob[240u64 + q] = oa1[q]
+        oob[320u64 + q] = oa2[q]
+        oob[400u64 + q] = c1[q]
+        q += 1u64
+    }
+    let e7: bool = {
+        let _ = FitsView.parse(oob)?
+        false
+    } catch {
+        FitsError.DataOutOfBounds { .. } => true,
+        e => fail e,
+    }
+    assert e7
+}
+
+test "multi_block_header_wcs_duplicate_and_unpadded_tail" {
+    // Emit > 40 cards so the header spans 2 x 2,880 = 5,760 bytes
+    let h: FitsHeaderBuilder = FitsHeaderBuilder.primary(.F32, [2u64, 2u64])?
+    h.card_string("OBJECT", "M51 Whirlpool", .Some("target name"))?
+    h.card_string("TELESCOP", "JWST", .Some("telescope"))?
+    h.card_string("INSTRUME", "NIRCAM", .Some("instrument"))?
+    h.card_float("CRPIX1", 64.5f64, .Some("ref pixel X"))?
+    h.card_float("CRPIX2", 64.5f64, .Some("ref pixel Y"))?
+    h.card_float("CRVAL1", 202.469575f64, .Some("RA deg"))?
+    h.card_float("CRVAL2", 47.195258f64, .Some("DEC deg"))?
+    h.card_float("CDELT1", -0.000277778f64, .Some("deg/pix"))?
+    h.card_float("CDELT2", 0.000277778f64, .Some("deg/pix"))?
+    h.card_string("CTYPE1", "RA---TAN", .None)?
+    h.card_string("CTYPE2", "DEC--TAN", .None)?
+    h.card_int("DUPKEY", 10i64, .Some("first"))?
+    h.card_int("DUPKEY", 99i64, .Some("last value wins"))?
+    let c: u64 = 0u64
+    while c < 30u64 {
+        h.card_comment("padding header beyond single 2880-byte block")
+        c += 1u64
+    }
+    let w: FitsWriter = FitsWriter.new()
+    w.write_image_f32(move h, [1.0f32, 2.0f32, 3.0f32, 4.0f32], true)?
+    let raw: Vec<u8> = w.finish()?
+
+    // Header should occupy 2 blocks (5760 B) + 1 data block (2880 B) = 8640 B
+    assert raw.len() == FITS_BLOCK_SIZE * 3u64
+    let fv: FitsView = FitsView.parse(raw.view_of())?
+    let p: HduView = fv.primary()
+    assert p.data_offset == FITS_BLOCK_SIZE * 2u64
+    assert p.header.get_int("DUPKEY")? == .Some(99i64)
+    assert p.header.get_float("CRVAL1")? == .Some(202.469575f64)
+    assert p.header.get_string_raw("CTYPE1")? is .Some(ct1) && ct1.eq_bytes("RA---TAN")
+    assert verify_hdu_checksum(p)
+
+    // Tolerate unpadded trailing data bytes on final HDU (5760 header + 16 exact data bytes)
+    let unpadded: [u8] = raw.view_of()[0u64..FITS_BLOCK_SIZE * 2u64 + 16u64]
+    let fv_unpad: FitsView = FitsView.parse(unpadded)?
+    let img: ImageView = ImageView.from_hdu(fv_unpad.primary())?
+    assert img.pixels_f32()?.get(3u64)?.to_bits() == 4.0f32.to_bits()
+    assert fv_unpad.hdu_count()? == 1u64
+}
+
+test "continue_blank_trim_and_escaped_quotes_across_boundary" {
+    let blk: [u8; 2880] = [0x20u8; 2880]
+    let cards: [[u8; 80]; 8] = [
+        make_card80("SIMPLE  =                    T"),
+        make_card80("BITPIX  =                    8"),
+        make_card80("NAXIS   =                    0"),
+        make_card80("BLANKC  = 'Hello   &'"),
+        make_card80("CONTINUE  '   ' / blank continuation trims spaces before &"),
+        make_card80("ORPHAN  =                   42"),
+        make_card80("CONTINUE  'orphaned continuation acts as comment'"),
+        make_card80("END"),
+    ]
+    let ci: u64 = 0u64
+    while ci < 8u64 {
+        let j: u64 = 0u64
+        while j < 80u64 {
+            blk[ci * 80u64 + j] = cards[ci][j]
+            j += 1u64
+        }
+        ci += 1u64
+    }
+    let fv: FitsView = FitsView.parse(blk)?
+    let h: HeaderView = fv.primary().header
+    assert h.get_string("BLANKC")? == .Some("Hello")
+    let out: [u8; 32] = [0u8; 32]
+    let .Some(n) = h.get_long_string_into("BLANKC", mut out)? else { assert false; return () }
+    assert slice_eq(out[0u64..n], "Hello")
+    assert h.get_int("ORPHAN")? == .Some(42i64)
+}

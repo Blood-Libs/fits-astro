@@ -1,0 +1,994 @@
+/// Zero-allocation NASA FITS 4.0 Binary Table (`BINTABLE`) and ASCII Table (`TABLE`)
+/// schema parsers and row/cell decoders.
+///
+/// Supports:
+/// - Complete `BINTABLE` `TFORMn` grammar (FITS 4.0 §7.3.1, Table 18):
+///   `L` (logical), `X` (bit array), `B` (`u8`), `I` (`i16`), `J` (`i32`), `K` (`i64`),
+///   `A` (ASCII char/string), `E` (`f32`), `D` (`f64`), `C` (complex `f32`),
+///   `M` (complex `f64`), repeat counts `rT`, and `P`/`Q` variable-length array heap
+///   descriptors (`rPt(emax)` / `rQt(emax)`).
+/// - Zero-alloc `BinTableView`, `BinTableSchema` (single-pass header scan up to 64 columns;
+///   `parse_schema_vec` for arbitrary `1..=999` columns), `BinTableRowIter`, and `BinTableRow`.
+/// - Complete `TABLE` ASCII Table grammar (FITS 4.0 §7.2): `TBCOLn` + `TFORMn`
+///   (`Aw`, `Iw`, `Fw.d`, `Ew.d`, `Dw.d`) with Fortran `D`/`d` exponents and implied decimals.
+/// - Zero-alloc `AsciiTableView`, `AsciiTableSchema`, `AsciiTableRowIter`, and `AsciiTableRow`.
+namespace fits_astro
+
+// ---------------------------------------------------------------------------
+// Binary Table (BINTABLE) TFORMn Types
+// ---------------------------------------------------------------------------
+
+/// Element scalar type inside a `BINTABLE` fixed column or `P`/`Q` heap variable-length array.
+@derive(Copy, Eq, Show)
+pub enum BinElemKind {
+    /// `'L'` — Logical (`1` byte: `'T'`, `'F'`, or `0x00` null).
+    Logical
+    /// `'X'` — Bit (`1` bit, MSB-first packed in `ceil(r/8)` bytes).
+    Bit
+    /// `'B'` — Unsigned 8-bit integer (`1` byte).
+    Byte
+    /// `'I'` — Big-endian signed 16-bit integer (`2` bytes).
+    I16
+    /// `'J'` — Big-endian signed 32-bit integer (`4` bytes).
+    I32
+    /// `'K'` — Big-endian signed 64-bit integer (`8` bytes).
+    I64
+    /// `'A'` — ASCII character (`1` byte).
+    Char
+    /// `'E'` — Big-endian IEEE 754 `f32` (`4` bytes).
+    F32
+    /// `'D'` — Big-endian IEEE 754 `f64` (`8` bytes).
+    F64
+    /// `'C'` — Big-endian single-precision complex `(f32, f32)` (`8` bytes).
+    ComplexF32
+    /// `'M'` — Big-endian double-precision complex `(f64, f64)` (`16` bytes).
+    ComplexF64
+}
+
+@inline(always)
+pub fn BinElemKind.from_code(b: u8) -> Option<BinElemKind> {
+    match b {
+        76u8 => .Some(.Logical),     // 'L'
+        88u8 => .Some(.Bit),         // 'X'
+        66u8 => .Some(.Byte),        // 'B'
+        73u8 => .Some(.I16),         // 'I'
+        74u8 => .Some(.I32),         // 'J'
+        75u8 => .Some(.I64),         // 'K'
+        65u8 => .Some(.Char),        // 'A'
+        69u8 => .Some(.F32),         // 'E'
+        68u8 => .Some(.F64),         // 'D'
+        67u8 => .Some(.ComplexF32),  // 'C'
+        77u8 => .Some(.ComplexF64),  // 'M'
+        _ => .None,
+    }
+}
+
+/// Byte size of one element of `k` (note: for `Bit`, use `div_ceil_u64(count, 8)`).
+@inline(always)
+pub fn BinElemKind.byte_size(k: BinElemKind) -> u64 {
+    match k {
+        .Logical | .Bit | .Byte | .Char => 1u64,
+        .I16 => 2u64,
+        .I32 | .F32 => 4u64,
+        .I64 | .F64 | .ComplexF32 => 8u64,
+        .ComplexF64 => 16u64,
+    }
+}
+
+/// Compute exact byte length of `count` elements of `k` in a table row or heap.
+@inline(always)
+pub fn BinElemKind.array_byte_len(k: BinElemKind, count: u64) -> u64 fails { FitsError } {
+    if k == .Bit {
+        div_ceil_u64(count, 8u64)
+    } else {
+        checked_mul_u64(count, k.byte_size())?
+    }
+}
+
+/// Column type parsed from a `BINTABLE` `TFORMn` string.
+@derive(Copy, Eq, Show)
+pub enum BinColKind {
+    Logical
+    Bit
+    Byte
+    I16
+    I32
+    I64
+    Char
+    F32
+    F64
+    ComplexF32
+    ComplexF64
+    /// `'P'` — 32-bit heap array descriptor `(u32 count, u32 byte_offset)` = 8 bytes.
+    VarArray32 { pub elem_kind: BinElemKind, pub max_elems: u64 }
+    /// `'Q'` — 64-bit heap array descriptor `(u64 count, u64 byte_offset)` = 16 bytes.
+    VarArray64 { pub elem_kind: BinElemKind, pub max_elems: u64 }
+}
+
+/// Resolved layout specification for one `BINTABLE` column.
+@derive(Copy, Eq, Show)
+pub struct BinColSpec {
+    /// 0-based column index.
+    pub col_index: u32
+    /// Column data type (`L`, `X`, `B`, `I`, `J`, `K`, `A`, `E`, `D`, `C`, `M`, `P`, `Q`).
+    pub kind: BinColKind
+    /// Repeat count `r` (`1` if omitted in `TFORMn`, `0` permitted by FITS 4.0).
+    pub repeat: u64
+    /// Byte offset of this column from the start of each fixed-width row.
+    pub byte_offset: u64
+    /// Byte width occupied by this column inside each row.
+    pub byte_width: u64
+}
+
+/// Decoded variable-length array descriptor read from a `P` or `Q` column cell.
+@derive(Copy, Eq, Show)
+pub struct VarArrayDesc {
+    pub elem_kind: BinElemKind
+    pub count: u64
+    pub heap_offset: u64
+}
+
+/// Parse a `BINTABLE` `TFORMn` string (e.g. `"K"`, `"16A"`, `"2E"`, `"12X"`, `"1PB(128)"`, `"QD"`).
+/// Returns `(BinColKind, repeat_count, byte_width)`.
+pub fn parse_bin_tform(raw: [u8], field_1based: u32) -> (BinColKind, u64, u64) fails { FitsError } {
+    let s: [u8] = trim_ascii(raw)
+    let n: u64 = s.len()
+    if n == 0u64 {
+        fail .InvalidTForm { field: field_1based }
+    }
+    let pos: u64 = 0u64
+    while pos < n && s[pos] >= 48u8 && s[pos] <= 57u8 {
+        pos += 1u64
+    }
+    let repeat: u64 = if pos == 0u64 {
+        1u64
+    } else {
+        let .Some(r) = parse_u64_digits(s[0u64..pos]) else {
+            fail .InvalidTForm { field: field_1based }
+        }
+        r
+    }
+    if pos >= n {
+        fail .InvalidTForm { field: field_1based }
+    }
+    let code: u8 = s[pos]
+    pos += 1u64
+
+    if code == 80u8 || code == 81u8 {
+        // Variable-length array descriptor: rPt(emax) or rQt(emax), repeat must be 0 or 1.
+        if repeat > 1u64 || pos >= n {
+            fail .InvalidTForm { field: field_1based }
+        }
+        let .Some(elem_kind) = BinElemKind.from_code(s[pos]) else {
+            fail .InvalidTForm { field: field_1based }
+        }
+        pos += 1u64
+        let max_elems: u64 = 0u64
+        if pos < n && s[pos] == 40u8 {
+            // Optional "(emax)" suffix.
+            let close: u64 = n
+            let k: u64 = pos + 1u64
+            while k < n {
+                if s[k] == 41u8 {
+                    close = k
+                    break
+                }
+                k += 1u64
+            }
+            if close >= n {
+                fail .InvalidTForm { field: field_1based }
+            }
+            let inside: [u8] = trim_ascii(s[pos + 1u64..close])
+            if inside.len() > 0u64 {
+                let .Some(em) = parse_u64_digits(inside) else {
+                    fail .InvalidTForm { field: field_1based }
+                }
+                max_elems = em
+            }
+        }
+        if code == 80u8 {
+            let bw: u64 = if repeat == 0u64 { 0u64 } else { 8u64 }
+            return (.VarArray32 { elem_kind, max_elems }, repeat, bw)
+        } else {
+            let bw: u64 = if repeat == 0u64 { 0u64 } else { 16u64 }
+            return (.VarArray64 { elem_kind, max_elems }, repeat, bw)
+        }
+    }
+
+    let .Some(ek) = BinElemKind.from_code(code) else {
+        fail .InvalidTForm { field: field_1based }
+    }
+    let bw: u64 = ek.array_byte_len(repeat)?
+    let kind: BinColKind = match ek {
+        .Logical => .Logical,
+        .Bit => .Bit,
+        .Byte => .Byte,
+        .I16 => .I16,
+        .I32 => .I32,
+        .I64 => .I64,
+        .Char => .Char,
+        .F32 => .F32,
+        .F64 => .F64,
+        .ComplexF32 => .ComplexF32,
+        .ComplexF64 => .ComplexF64,
+    }
+    (kind, repeat, bw)
+}
+
+priv fn default_bin_col() -> BinColSpec {
+    BinColSpec {
+        col_index: 0u32,
+        kind: .Byte,
+        repeat: 0u64,
+        byte_offset: 0u64,
+        byte_width: 0u64,
+    }
+}
+
+/// Zero-allocation inline `BINTABLE` schema (up to `FITS_MAX_INLINE_COLS = 64` columns).
+@derive(Copy)
+pub struct BinTableSchema {
+    pub col_count: u32
+    pub row_width: u64
+    pub cols: [BinColSpec; 64]
+}
+
+@inline(always)
+pub fn BinTableSchema.get(s: BinTableSchema, col_0based: u32) -> BinColSpec fails { FitsError } {
+    if col_0based >= s.col_count {
+        fail .IndexOutOfBounds { index: col_0based.to_u64(), len: s.col_count.to_u64() }
+    }
+    s.cols[col_0based.to_u64()]
+}
+
+// ---------------------------------------------------------------------------
+// BinTableView, BinTableRowIter & BinTableRow (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view over a FITS Binary Table (`XTENSION = 'BINTABLE'`) HDU.
+@derive(Copy)
+pub struct BinTableView {
+    pub header: HeaderView
+    /// Fixed-width main data table bytes (`NAXIS1 * NAXIS2` bytes).
+    pub main_table: [u8]
+    /// Supplemental variable-length array heap bytes (starting at `THEAP`, length `data_len - THEAP`).
+    pub heap: [u8]
+    /// Bytes per row (`NAXIS1`).
+    pub row_width: u64
+    /// Number of rows (`NAXIS2`).
+    pub num_rows: u64
+    /// Number of fields per row (`TFIELDS`).
+    pub num_cols: u32
+}
+
+/// Construct a `BinTableView` from a validated `HduView` with 0 heap allocations.
+pub fn BinTableView.from_hdu(hdu: HduView) -> BinTableView from { hdu } fails { FitsError } {
+    if hdu.header.kind != .BinTable {
+        fail .InvalidTableHeader
+    }
+    let row_width: u64 = hdu.header.naxes[0u64]
+    let num_rows: u64 = hdu.header.naxes[1u64]
+    let main_len: u64 = checked_mul_u64(row_width, num_rows)?
+    if main_len > hdu.data.len() || hdu.header.theap > hdu.data.len() {
+        fail .DataOutOfBounds {
+            offset: hdu.data_offset,
+            length: main_len,
+            available: hdu.data.len(),
+        }
+    }
+    BinTableView {
+        header: hdu.header,
+        main_table: hdu.data[0u64..main_len],
+        heap: hdu.data[hdu.header.theap..hdu.data.len()],
+        row_width,
+        num_rows,
+        num_cols: hdu.header.tfields,
+    }
+}
+
+/// Convenience helper returning `.Some(BinTableView)` if this HDU is a `BINTABLE`.
+pub fn HduView.as_bintable(hdu: HduView) -> Option<BinTableView> from { hdu } {
+    if hdu.header.kind != .BinTable {
+        return .None
+    }
+    let row_width: u64 = hdu.header.naxes[0u64]
+    let num_rows: u64 = hdu.header.naxes[1u64]
+    let main_len: u64 = row_width * num_rows
+    if main_len > hdu.data.len() || hdu.header.theap > hdu.data.len() {
+        return .None
+    }
+    .Some(BinTableView {
+        header: hdu.header,
+        main_table: hdu.data[0u64..main_len],
+        heap: hdu.data[hdu.header.theap..hdu.data.len()],
+        row_width,
+        num_rows,
+        num_cols: hdu.header.tfields,
+    })
+}
+
+/// Single-pass zero-allocation parser of `TFORM1..TFORMn` into `BinTableSchema`,
+/// verifying every column is present and `sum(byte_width) == NAXIS1`.
+pub fn BinTableView.parse_schema(t: BinTableView) -> BinTableSchema fails { FitsError } {
+    if t.num_cols.to_u64() > FITS_MAX_INLINE_COLS {
+        fail .TooManyInlineCols { count: t.num_cols, max: FITS_MAX_INLINE_COLS.to_u32() }
+    }
+    let cols: [BinColSpec; 64] = [default_bin_col(); 64]
+    let seen: [bool; 64] = [false; 64]
+
+    let it: CardIter = t.header.cards()
+    loop {
+        let .Some(card) = it.next()? else { break }
+        if card.kind is .Value { keyword, value: .String(sv), .. } {
+            if match_indexed_keyword(keyword, "TFORM") is .Some(col1) {
+                if col1 >= 1u32 && col1 <= t.num_cols {
+                    let idx: u64 = (col1 - 1u32).to_u64()
+                    let (kind, repeat, bw): (BinColKind, u64, u64) = parse_bin_tform(sv.inner, col1)?
+                    cols[idx] = BinColSpec {
+                        col_index: col1 - 1u32,
+                        kind,
+                        repeat,
+                        byte_offset: 0u64,
+                        byte_width: bw,
+                    }
+                    seen[idx] = true
+                }
+            }
+        }
+    }
+
+    let off: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.num_cols.to_u64() {
+        if !seen[i] {
+            fail .InvalidTForm { field: (i + 1u64).to_u32() }
+        }
+        cols[i].byte_offset = off
+        off = checked_add_u64(off, cols[i].byte_width)?
+        i += 1u64
+    }
+    if off != t.row_width {
+        fail .InvalidTableHeader
+    }
+    BinTableSchema {
+        col_count: t.num_cols,
+        row_width: t.row_width,
+        cols,
+    }
+}
+
+/// Allocating `TFORM1..TFORMn` schema parser supporting arbitrary FITS tables up to 999 columns.
+pub fn BinTableView.parse_schema_vec(t: BinTableView) -> Vec<BinColSpec> fails { FitsError } {
+    let n: u64 = t.num_cols.to_u64()
+    let cols: Vec<BinColSpec> = Vec.with_capacity<BinColSpec>(n)
+    let seen: Vec<bool> = Vec.with_capacity<bool>(n)
+    let k: u64 = 0u64
+    while k < n {
+        cols.push(default_bin_col())
+        seen.push(false)
+        k += 1u64
+    }
+    let it: CardIter = t.header.cards()
+    loop {
+        let .Some(card) = it.next()? else { break }
+        if card.kind is .Value { keyword, value: .String(sv), .. } {
+            if match_indexed_keyword(keyword, "TFORM") is .Some(col1) {
+                if col1 >= 1u32 && col1 <= t.num_cols {
+                    let idx: u64 = (col1 - 1u32).to_u64()
+                    let (kind, repeat, bw): (BinColKind, u64, u64) = parse_bin_tform(sv.inner, col1)?
+                    cols[idx] = BinColSpec {
+                        col_index: col1 - 1u32,
+                        kind,
+                        repeat,
+                        byte_offset: 0u64,
+                        byte_width: bw,
+                    }
+                    seen[idx] = true
+                }
+            }
+        }
+    }
+    let off: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if !seen[i] {
+            fail .InvalidTForm { field: (i + 1u64).to_u32() }
+        }
+        cols[i].byte_offset = off
+        off = checked_add_u64(off, cols[i].byte_width)?
+        i += 1u64
+    }
+    if off != t.row_width {
+        fail .InvalidTableHeader
+    }
+    cols
+}
+
+/// Zero-copy view of one fixed-width `BINTABLE` row plus its associated heap slice.
+@derive(Copy)
+pub struct BinTableRow {
+    /// Exact `NAXIS1`-byte slice for this row.
+    pub bytes: [u8]
+    /// Table heap slice used to resolve `P`/`Q` variable-length array descriptors.
+    pub heap: [u8]
+    /// 0-based row index.
+    pub index: u64
+}
+
+/// Zero-allocation iterator over every fixed-width row of a `BINTABLE`.
+@derive(Copy)
+pub struct BinTableRowIter {
+    priv main_table: [u8]
+    priv heap: [u8]
+    priv row_width: u64
+    priv num_rows: u64
+    priv row_idx: u64
+}
+
+@inline(always)
+pub fn BinTableView.rows(t: BinTableView) -> BinTableRowIter from { t } {
+    BinTableRowIter {
+        main_table: t.main_table,
+        heap: t.heap,
+        row_width: t.row_width,
+        num_rows: t.num_rows,
+        row_idx: 0u64,
+    }
+}
+
+@inline(always)
+pub fn BinTableView.row(t: BinTableView, index: u64) -> BinTableRow from { t } fails { FitsError } {
+    if index >= t.num_rows {
+        fail .IndexOutOfBounds { index, len: t.num_rows }
+    }
+    let start: u64 = index * t.row_width
+    BinTableRow {
+        bytes: t.main_table[start..start + t.row_width],
+        heap: t.heap,
+        index,
+    }
+}
+
+@inline(always)
+pub fn BinTableRowIter.remaining(it: BinTableRowIter) -> u64 { it.num_rows - it.row_idx }
+
+@inline(always)
+pub fn BinTableRowIter.next(mut it: BinTableRowIter) -> Option<BinTableRow> from { it } {
+    if it.row_idx >= it.num_rows {
+        return .None
+    }
+    let idx: u64 = it.row_idx
+    let start: u64 = idx * it.row_width
+    it.row_idx = idx + 1u64
+    .Some(BinTableRow {
+        bytes: it.main_table[start..start + it.row_width],
+        heap: it.heap,
+        index: idx,
+    })
+}
+
+// -- Typed zero-alloc BinTableRow cell accessors --
+
+/// Raw byte slice of column `col` in this row.
+@inline(always)
+pub fn BinTableRow.field_bytes(r: BinTableRow, col: BinColSpec) -> [u8] from { r } fails { FitsError } {
+    let end: u64 = checked_add_u64(col.byte_offset, col.byte_width)?
+    if end > r.bytes.len() {
+        fail .IndexOutOfBounds { index: end, len: r.bytes.len() }
+    }
+    r.bytes[col.byte_offset..end]
+}
+
+/// Read raw byte of a Logical (`L`) cell (`'T'` = `0x54`, `'F'` = `0x46`, `0x00` = null).
+@inline(always)
+pub fn BinTableRow.read_logical_raw(r: BinTableRow, col: BinColSpec, idx: u64) -> u8 fails { FitsError } {
+    if col.kind != .Logical { fail .BitpixMismatch }
+    if idx >= col.repeat { fail .IndexOutOfBounds { index: idx, len: col.repeat } }
+    r.bytes[col.byte_offset + idx]
+}
+
+/// Read FITS 4.0 §7.3.3.1 Logical (`L`) cell: `'T'` -> `.Some(true)`, `'F'` -> `.Some(false)`, `0x00` -> `.None`.
+@inline(always)
+pub fn BinTableRow.read_logical(r: BinTableRow, col: BinColSpec, idx: u64) -> Option<bool> fails { FitsError } {
+    let raw: u8 = r.read_logical_raw(col, idx)?
+    if raw == 84u8 {
+        .Some(true)
+    } else if raw == 70u8 {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Read bit `bit_idx` (0-based, MSB-first per FITS 4.0 §7.3.3.2) from an `X` bit-array column.
+@inline(always)
+pub fn BinTableRow.read_bit(r: BinTableRow, col: BinColSpec, bit_idx: u64) -> bool fails { FitsError } {
+    if col.kind != .Bit { fail .BitpixMismatch }
+    if bit_idx >= col.repeat { fail .IndexOutOfBounds { index: bit_idx, len: col.repeat } }
+    let byte_i: u64 = col.byte_offset + (bit_idx >> 3u64)
+    let shift: u8 = (7u64 - (bit_idx & 7u64)).to_u8()
+    ((r.bytes[byte_i] >> shift) & 1u8) != 0u8
+}
+
+/// Read unsigned byte element `idx` from a `B` column.
+@inline(always)
+pub fn BinTableRow.read_u8(r: BinTableRow, col: BinColSpec, idx: u64) -> u8 fails { FitsError } {
+    if col.kind != .Byte { fail .BitpixMismatch }
+    if idx >= col.repeat { fail .IndexOutOfBounds { index: idx, len: col.repeat } }
+    r.bytes[col.byte_offset + idx]
+}
+
+/// Read big-endian `i16` element `idx` from an `I` column.
+@inline(always)
+pub fn BinTableRow.read_i16(r: BinTableRow, col: BinColSpec, idx: u64) -> i16 fails { FitsError } {
+    if col.kind != .I16 { fail .BitpixMismatch }
+    if idx >= col.repeat { fail .IndexOutOfBounds { index: idx, len: col.repeat } }
+    std.bytes.load_i16_be(r.bytes, col.byte_offset + idx * 2u64)
+}
+
+/// Read big-endian `i32` element `idx` from a `J` column.
+@inline(always)
+pub fn BinTableRow.read_i32(r: BinTableRow, col: BinColSpec, idx: u64) -> i32 fails { FitsError } {
+    if col.kind != .I32 { fail .BitpixMismatch }
+    if idx >= col.repeat { fail .IndexOutOfBounds { index: idx, len: col.repeat } }
+    std.bytes.load_i32_be(r.bytes, col.byte_offset + idx * 4u64)
+}
+
+/// Read big-endian `i64` element `idx` from a `K` column.
+@inline(always)
+pub fn BinTableRow.read_i64(r: BinTableRow, col: BinColSpec, idx: u64) -> i64 fails { FitsError } {
+    if col.kind != .I64 { fail .BitpixMismatch }
+    if idx >= col.repeat { fail .IndexOutOfBounds { index: idx, len: col.repeat } }
+    std.bytes.load_i64_be(r.bytes, col.byte_offset + idx * 8u64)
+}
+
+/// Read big-endian IEEE 754 `f32` element `idx` from an `E` column.
+@inline(always)
+pub fn BinTableRow.read_f32(r: BinTableRow, col: BinColSpec, idx: u64) -> f32 fails { FitsError } {
+    if col.kind != .F32 { fail .BitpixMismatch }
+    if idx >= col.repeat { fail .IndexOutOfBounds { index: idx, len: col.repeat } }
+    std.f32.from_bits(std.bytes.load_u32_be(r.bytes, col.byte_offset + idx * 4u64))
+}
+
+/// Read big-endian IEEE 754 `f64` element `idx` from a `D` column.
+@inline(always)
+pub fn BinTableRow.read_f64(r: BinTableRow, col: BinColSpec, idx: u64) -> f64 fails { FitsError } {
+    if col.kind != .F64 { fail .BitpixMismatch }
+    if idx >= col.repeat { fail .IndexOutOfBounds { index: idx, len: col.repeat } }
+    std.f64.from_bits(std.bytes.load_u64_be(r.bytes, col.byte_offset + idx * 8u64))
+}
+
+/// Read big-endian single-precision complex `(real, imag)` element `idx` from a `C` column.
+@inline(always)
+pub fn BinTableRow.read_complex_f32(r: BinTableRow, col: BinColSpec, idx: u64) -> (f32, f32) fails { FitsError } {
+    if col.kind != .ComplexF32 { fail .BitpixMismatch }
+    if idx >= col.repeat { fail .IndexOutOfBounds { index: idx, len: col.repeat } }
+    let at: u64 = col.byte_offset + idx * 8u64
+    let re: f32 = std.f32.from_bits(std.bytes.load_u32_be(r.bytes, at))
+    let im: f32 = std.f32.from_bits(std.bytes.load_u32_be(r.bytes, at + 4u64))
+    (re, im)
+}
+
+/// Read big-endian double-precision complex `(real, imag)` element `idx` from an `M` column.
+@inline(always)
+pub fn BinTableRow.read_complex_f64(r: BinTableRow, col: BinColSpec, idx: u64) -> (f64, f64) fails { FitsError } {
+    if col.kind != .ComplexF64 { fail .BitpixMismatch }
+    if idx >= col.repeat { fail .IndexOutOfBounds { index: idx, len: col.repeat } }
+    let at: u64 = col.byte_offset + idx * 16u64
+    let re: f64 = std.f64.from_bits(std.bytes.load_u64_be(r.bytes, at))
+    let im: f64 = std.f64.from_bits(std.bytes.load_u64_be(r.bytes, at + 8u64))
+    (re, im)
+}
+
+/// Read raw character bytes from an `A` column (zero-copy).
+@inline(always)
+pub fn BinTableRow.read_chars(r: BinTableRow, col: BinColSpec) -> [u8] from { r } fails { FitsError } {
+    if col.kind != .Char { fail .BitpixMismatch }
+    r.field_bytes(col)?
+}
+
+/// Read trimmed ASCII string slice from an `A` column (stopping at first NUL and stripping trailing spaces).
+@inline(always)
+pub fn BinTableRow.read_str_trimmed(r: BinTableRow, col: BinColSpec) -> [u8] from { r } fails { FitsError } {
+    let raw: [u8] = r.read_chars(col)?
+    let end: u64 = 0u64
+    while end < raw.len() && raw[end] != 0u8 {
+        end += 1u64
+    }
+    trim_fits_spaces_end(raw[0u64..end])
+}
+
+/// Read a 32-bit (`P`) or 64-bit (`Q`) variable-length array heap descriptor from this row.
+@inline(always)
+pub fn BinTableRow.read_var_array_desc(r: BinTableRow, col: BinColSpec) -> VarArrayDesc fails { FitsError } {
+    if col.repeat == 0u64 {
+        match col.kind {
+            .VarArray32 { elem_kind, .. } | .VarArray64 { elem_kind, .. } => {
+                return VarArrayDesc { elem_kind, count: 0u64, heap_offset: 0u64 }
+            }
+            _ => fail .BitpixMismatch,
+        }
+    }
+    match col.kind {
+        .VarArray32 { elem_kind, .. } => {
+            let cnt: u64 = std.bytes.load_u32_be(r.bytes, col.byte_offset).to_u64()
+            let off: u64 = std.bytes.load_u32_be(r.bytes, col.byte_offset + 4u64).to_u64()
+            VarArrayDesc { elem_kind, count: cnt, heap_offset: off }
+        }
+        .VarArray64 { elem_kind, .. } => {
+            let cnt: u64 = std.bytes.load_u64_be(r.bytes, col.byte_offset)
+            let off: u64 = std.bytes.load_u64_be(r.bytes, col.byte_offset + 8u64)
+            VarArrayDesc { elem_kind, count: cnt, heap_offset: off }
+        }
+        _ => fail .BitpixMismatch,
+    }
+}
+
+/// Resolve a `P`/`Q` variable-length array descriptor into its exact big-endian byte slice in `row.heap`.
+pub fn BinTableRow.read_var_array_bytes(
+    r: BinTableRow,
+    col: BinColSpec,
+) -> (VarArrayDesc, [u8]) from { r } fails { FitsError } {
+    let desc: VarArrayDesc = r.read_var_array_desc(col)?
+    if desc.count == 0u64 {
+        return (desc, r.heap[0u64..0u64])
+    }
+    let byte_len: u64 = desc.elem_kind.array_byte_len(desc.count)?
+    let end: u64 = checked_add_u64(desc.heap_offset, byte_len)?
+    if end > r.heap.len() {
+        fail .HeapOutOfBounds {
+            offset: desc.heap_offset,
+            length: byte_len,
+            available: r.heap.len(),
+        }
+    }
+    (desc, r.heap[desc.heap_offset..end])
+}
+
+// ---------------------------------------------------------------------------
+// ASCII Table (TABLE) TBCOLn / TFORMn Parser & Row Iterator (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Column display/parse format declared by an ASCII Table (`TABLE`) `TFORMn` keyword.
+@derive(Copy, Eq, Show)
+pub enum AsciiColKind {
+    /// `Aw` — ASCII character string of width `w`.
+    Char
+    /// `Iw` — Decimal integer of width `w`.
+    Int
+    /// `Fw.d` — Fixed-point decimal float (`d` implied fractional digits if `.` omitted).
+    FixedFloat { pub decimals: u32 }
+    /// `Ew.d` — Exponential `E` float (`d` implied fractional digits if `.` omitted).
+    ExpE { pub decimals: u32 }
+    /// `Dw.d` — Exponential `D` float (`d` implied fractional digits if `.` omitted).
+    ExpD { pub decimals: u32 }
+}
+
+/// Resolved layout specification for one ASCII Table (`TABLE`) column.
+@derive(Copy, Eq, Show)
+pub struct AsciiColSpec {
+    /// 0-based column index.
+    pub col_index: u32
+    /// 1-based starting byte column (`TBCOLn`).
+    pub tbcol: u64
+    /// 0-based byte offset within each row (`TBCOLn - 1`).
+    pub byte_offset: u64
+    /// Field width in bytes (`w`).
+    pub width: u64
+    /// Declared ASCII column format.
+    pub kind: AsciiColKind
+}
+
+/// Parse an ASCII Table `TFORMn` descriptor (`Aw`, `Iw`, `Fw.d`, `Ew.d`, `Dw.d`).
+/// Returns `(AsciiColKind, width)`.
+pub fn parse_ascii_tform(raw: [u8], field_1based: u32) -> (AsciiColKind, u64) fails { FitsError } {
+    let s: [u8] = trim_ascii(raw)
+    let n: u64 = s.len()
+    if n < 2u64 {
+        fail .InvalidTForm { field: field_1based }
+    }
+    let code: u8 = s[0u64]
+    let rest: [u8] = s[1u64..n]
+
+    if code == 65u8 || code == 73u8 {
+        // Aw or Iw
+        let .Some(w) = parse_u64_digits(rest) else {
+            fail .InvalidTForm { field: field_1based }
+        }
+        if w == 0u64 {
+            fail .InvalidTForm { field: field_1based }
+        }
+        let kind: AsciiColKind = if code == 65u8 { .Char } else { .Int }
+        return (kind, w)
+    }
+
+    if code == 70u8 || code == 69u8 || code == 68u8 {
+        // Fw.d, Ew.d, Dw.d
+        let dot: u64 = rest.len()
+        let i: u64 = 0u64
+        while i < rest.len() {
+            if rest[i] == 46u8 {
+                dot = i
+                break
+            }
+            i += 1u64
+        }
+        if dot == 0u64 || dot + 1u64 >= rest.len() {
+            fail .InvalidTForm { field: field_1based }
+        }
+        let .Some(w) = parse_u64_digits(rest[0u64..dot]) else {
+            fail .InvalidTForm { field: field_1based }
+        }
+        let .Some(d) = parse_u64_digits(rest[dot + 1u64..rest.len()]) else {
+            fail .InvalidTForm { field: field_1based }
+        }
+        if w == 0u64 || d > 999u64 {
+            fail .InvalidTForm { field: field_1based }
+        }
+        let dec: u32 = d.to_u32()
+        let kind: AsciiColKind = if code == 70u8 {
+            .FixedFloat { decimals: dec }
+        } else if code == 69u8 {
+            .ExpE { decimals: dec }
+        } else {
+            .ExpD { decimals: dec }
+        }
+        return (kind, w)
+    }
+
+    fail .InvalidTForm { field: field_1based }
+}
+
+priv fn default_ascii_col() -> AsciiColSpec {
+    AsciiColSpec {
+        col_index: 0u32,
+        tbcol: 1u64,
+        byte_offset: 0u64,
+        width: 0u64,
+        kind: .Char,
+    }
+}
+
+/// Zero-allocation inline ASCII Table (`TABLE`) schema (up to `FITS_MAX_INLINE_COLS = 64` columns).
+@derive(Copy)
+pub struct AsciiTableSchema {
+    pub col_count: u32
+    pub row_width: u64
+    pub cols: [AsciiColSpec; 64]
+}
+
+@inline(always)
+pub fn AsciiTableSchema.get(s: AsciiTableSchema, col_0based: u32) -> AsciiColSpec fails { FitsError } {
+    if col_0based >= s.col_count {
+        fail .IndexOutOfBounds { index: col_0based.to_u64(), len: s.col_count.to_u64() }
+    }
+    s.cols[col_0based.to_u64()]
+}
+
+/// Zero-copy view over a FITS ASCII Table (`XTENSION = 'TABLE   '`) HDU.
+@derive(Copy)
+pub struct AsciiTableView {
+    pub header: HeaderView
+    /// Exact ASCII table byte payload (`NAXIS1 * NAXIS2` bytes).
+    pub data: [u8]
+    pub row_width: u64
+    pub num_rows: u64
+    pub num_cols: u32
+}
+
+pub fn AsciiTableView.from_hdu(hdu: HduView) -> AsciiTableView from { hdu } fails { FitsError } {
+    if hdu.header.kind != .AsciiTable {
+        fail .InvalidTableHeader
+    }
+    let row_width: u64 = hdu.header.naxes[0u64]
+    let num_rows: u64 = hdu.header.naxes[1u64]
+    let total: u64 = checked_mul_u64(row_width, num_rows)?
+    if total > hdu.data.len() {
+        fail .DataOutOfBounds {
+            offset: hdu.data_offset,
+            length: total,
+            available: hdu.data.len(),
+        }
+    }
+    AsciiTableView {
+        header: hdu.header,
+        data: hdu.data[0u64..total],
+        row_width,
+        num_rows,
+        num_cols: hdu.header.tfields,
+    }
+}
+
+pub fn HduView.as_asciitable(hdu: HduView) -> Option<AsciiTableView> from { hdu } {
+    if hdu.header.kind != .AsciiTable {
+        return .None
+    }
+    let row_width: u64 = hdu.header.naxes[0u64]
+    let num_rows: u64 = hdu.header.naxes[1u64]
+    let total: u64 = row_width * num_rows
+    if total > hdu.data.len() {
+        return .None
+    }
+    .Some(AsciiTableView {
+        header: hdu.header,
+        data: hdu.data[0u64..total],
+        row_width,
+        num_rows,
+        num_cols: hdu.header.tfields,
+    })
+}
+
+/// Single-pass zero-allocation parser of `TBCOL1..n` and `TFORM1..n` for an ASCII Table.
+pub fn AsciiTableView.parse_schema(t: AsciiTableView) -> AsciiTableSchema fails { FitsError } {
+    if t.num_cols.to_u64() > FITS_MAX_INLINE_COLS {
+        fail .TooManyInlineCols { count: t.num_cols, max: FITS_MAX_INLINE_COLS.to_u32() }
+    }
+    let cols: [AsciiColSpec; 64] = [default_ascii_col(); 64]
+    let seen_tform: [bool; 64] = [false; 64]
+    let seen_tbcol: [bool; 64] = [false; 64]
+
+    let it: CardIter = t.header.cards()
+    loop {
+        let .Some(card) = it.next()? else { break }
+        if card.kind is .Value { keyword, value, .. } {
+            if match_indexed_keyword(keyword, "TFORM") is .Some(col1) {
+                if col1 >= 1u32 && col1 <= t.num_cols {
+                    let .String(sv) = value else { fail .InvalidTForm { field: col1 } }
+                    let (kind, width): (AsciiColKind, u64) = parse_ascii_tform(sv.inner, col1)?
+                    let idx: u64 = (col1 - 1u32).to_u64()
+                    cols[idx].col_index = col1 - 1u32
+                    cols[idx].kind = kind
+                    cols[idx].width = width
+                    seen_tform[idx] = true
+                }
+            } else if match_indexed_keyword(keyword, "TBCOL") is .Some(col1) {
+                if col1 >= 1u32 && col1 <= t.num_cols {
+                    let .Int(iv) = value else { fail .InvalidTbcol { field: col1 } }
+                    if iv <= 0i64 {
+                        fail .InvalidTbcol { field: col1 }
+                    }
+                    let idx: u64 = (col1 - 1u32).to_u64()
+                    cols[idx].col_index = col1 - 1u32
+                    cols[idx].tbcol = iv.to_u64()
+                    cols[idx].byte_offset = iv.to_u64() - 1u64
+                    seen_tbcol[idx] = true
+                }
+            }
+        }
+    }
+
+    let i: u64 = 0u64
+    while i < t.num_cols.to_u64() {
+        let col1: u32 = (i + 1u64).to_u32()
+        if !seen_tbcol[i] {
+            fail .InvalidTbcol { field: col1 }
+        }
+        if !seen_tform[i] {
+            fail .InvalidTForm { field: col1 }
+        }
+        let end: u64 = checked_add_u64(cols[i].byte_offset, cols[i].width)?
+        if end > t.row_width {
+            fail .InvalidTbcol { field: col1 }
+        }
+        i += 1u64
+    }
+
+    AsciiTableSchema {
+        col_count: t.num_cols,
+        row_width: t.row_width,
+        cols,
+    }
+}
+
+/// Zero-copy view of one fixed-width ASCII Table row.
+@derive(Copy)
+pub struct AsciiTableRow {
+    pub bytes: [u8]
+    pub index: u64
+}
+
+/// Zero-allocation iterator over every fixed-width row of an ASCII Table (`TABLE`).
+@derive(Copy)
+pub struct AsciiTableRowIter {
+    priv data: [u8]
+    priv row_width: u64
+    priv num_rows: u64
+    priv row_idx: u64
+}
+
+@inline(always)
+pub fn AsciiTableView.rows(t: AsciiTableView) -> AsciiTableRowIter from { t } {
+    AsciiTableRowIter {
+        data: t.data,
+        row_width: t.row_width,
+        num_rows: t.num_rows,
+        row_idx: 0u64,
+    }
+}
+
+@inline(always)
+pub fn AsciiTableView.row(t: AsciiTableView, index: u64) -> AsciiTableRow from { t } fails { FitsError } {
+    if index >= t.num_rows {
+        fail .IndexOutOfBounds { index, len: t.num_rows }
+    }
+    let start: u64 = index * t.row_width
+    AsciiTableRow {
+        bytes: t.data[start..start + t.row_width],
+        index,
+    }
+}
+
+@inline(always)
+pub fn AsciiTableRowIter.remaining(it: AsciiTableRowIter) -> u64 { it.num_rows - it.row_idx }
+
+@inline(always)
+pub fn AsciiTableRowIter.next(mut it: AsciiTableRowIter) -> Option<AsciiTableRow> from { it } {
+    if it.row_idx >= it.num_rows {
+        return .None
+    }
+    let idx: u64 = it.row_idx
+    let start: u64 = idx * it.row_width
+    it.row_idx = idx + 1u64
+    .Some(AsciiTableRow {
+        bytes: it.data[start..start + it.row_width],
+        index: idx,
+    })
+}
+
+/// Raw `w`-byte slice of column `col` in this ASCII Table row.
+@inline(always)
+pub fn AsciiTableRow.field_raw(r: AsciiTableRow, col: AsciiColSpec) -> [u8] from { r } fails { FitsError } {
+    let end: u64 = checked_add_u64(col.byte_offset, col.width)?
+    if end > r.bytes.len() {
+        fail .IndexOutOfBounds { index: end, len: r.bytes.len() }
+    }
+    r.bytes[col.byte_offset..end]
+}
+
+/// Trimmed ASCII slice of column `col` in this ASCII Table row.
+@inline(always)
+pub fn AsciiTableRow.field_trimmed(r: AsciiTableRow, col: AsciiColSpec) -> [u8] from { r } fails { FitsError } {
+    trim_ascii(r.field_raw(col)?)
+}
+
+/// Parse an `Iw` decimal integer cell zero-alloc.
+pub fn AsciiTableRow.read_i64(r: AsciiTableRow, col: AsciiColSpec) -> i64 fails { FitsError } {
+    let raw: [u8] = r.field_raw(col)?
+    parse_fits_i64(raw, col.byte_offset)?
+}
+
+/// Parse an `Fw.d` / `Ew.d` / `Dw.d` floating-point cell zero-alloc, honoring Fortran `D`/`d`
+/// exponents and FITS 4.0 §7.2.5 implied decimal places when no explicit `.` appears.
+pub fn AsciiTableRow.read_f64(r: AsciiTableRow, col: AsciiColSpec) -> f64 fails { FitsError } {
+    let raw: [u8] = r.field_raw(col)?
+    let trimmed: [u8] = trim_ascii(raw)
+    let val: f64 = parse_fits_f64(trimmed, col.byte_offset)?
+
+    let implied_dec: u32 = match col.kind {
+        .FixedFloat { decimals } | .ExpE { decimals } | .ExpD { decimals } => decimals,
+        .Char | .Int => 0u32,
+    }
+    if implied_dec == 0u32 {
+        return val
+    }
+    // Per FITS 4.0 §7.2.5, an explicit '.' overrides the implied decimal width `d`.
+    let has_dot: bool = false
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        if trimmed[i] == 46u8 {
+            has_dot = true
+            break
+        }
+        i += 1u64
+    }
+    if has_dot {
+        return val
+    }
+    let scale: f64 = 1.0f64
+    let k: u32 = 0u32
+    while k < implied_dec {
+        scale = scale * 10.0f64
+        k += 1u32
+    }
+    val / scale
+}

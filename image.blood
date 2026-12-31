@@ -1,0 +1,406 @@
+/// Zero-copy NASA FITS 4.0 image data decoding for all 6 `BITPIX` types
+/// (`8`/`u8`, `16`/`i16`, `32`/`i32`, `64`/`i64`, `-32`/`f32`, `-64`/`f64`).
+///
+/// All iterators (`ImageU8Iter`, `ImageI16Iter`, `ImageI32Iter`, `ImageI64Iter`,
+/// `ImageF32Iter`, `ImageF64Iter`), `ImagePixels`, and `ImageView` are `@derive(Copy)`
+/// and perform **0 heap allocations**.
+namespace fits_astro
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Typed Big-Endian Pixel Iterators
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over `BITPIX = 8` unsigned byte pixels.
+@derive(Copy)
+pub struct ImageU8Iter {
+    priv data: [u8]
+    priv pos: u64
+}
+
+@inline(always)
+pub fn ImageU8Iter.next(mut it: ImageU8Iter) -> Option<u8> {
+    if it.pos >= it.data.len() {
+        return .None
+    }
+    let v: u8 = it.data[it.pos]
+    it.pos += 1u64
+    .Some(v)
+}
+
+@inline(always)
+pub fn ImageU8Iter.len(it: ImageU8Iter) -> u64 { it.data.len() }
+
+@inline(always)
+pub fn ImageU8Iter.remaining(it: ImageU8Iter) -> u64 { it.data.len() - it.pos }
+
+@inline(always)
+pub fn ImageU8Iter.get(it: ImageU8Iter, index: u64) -> u8 fails { FitsError } {
+    if index >= it.data.len() {
+        fail .IndexOutOfBounds { index, len: it.data.len() }
+    }
+    it.data[index]
+}
+
+/// Zero-allocation iterator over `BITPIX = 16` big-endian signed 16-bit integer pixels.
+@derive(Copy)
+pub struct ImageI16Iter {
+    priv data: [u8]
+    priv pos: u64
+}
+
+@inline(always)
+pub fn ImageI16Iter.next(mut it: ImageI16Iter) -> Option<i16> {
+    if it.pos + 2u64 > it.data.len() {
+        return .None
+    }
+    let v: i16 = std.bytes.load_i16_be(it.data, it.pos)
+    it.pos += 2u64
+    .Some(v)
+}
+
+@inline(always)
+pub fn ImageI16Iter.len(it: ImageI16Iter) -> u64 { it.data.len() / 2u64 }
+
+@inline(always)
+pub fn ImageI16Iter.remaining(it: ImageI16Iter) -> u64 { (it.data.len() - it.pos) / 2u64 }
+
+@inline(always)
+pub fn ImageI16Iter.get(it: ImageI16Iter, index: u64) -> i16 fails { FitsError } {
+    let total: u64 = it.len()
+    if index >= total {
+        fail .IndexOutOfBounds { index, len: total }
+    }
+    std.bytes.load_i16_be(it.data, index * 2u64)
+}
+
+/// Zero-allocation iterator over `BITPIX = 32` big-endian signed 32-bit integer pixels.
+@derive(Copy)
+pub struct ImageI32Iter {
+    priv data: [u8]
+    priv pos: u64
+}
+
+@inline(always)
+pub fn ImageI32Iter.next(mut it: ImageI32Iter) -> Option<i32> {
+    if it.pos + 4u64 > it.data.len() {
+        return .None
+    }
+    let v: i32 = std.bytes.load_i32_be(it.data, it.pos)
+    it.pos += 4u64
+    .Some(v)
+}
+
+@inline(always)
+pub fn ImageI32Iter.len(it: ImageI32Iter) -> u64 { it.data.len() / 4u64 }
+
+@inline(always)
+pub fn ImageI32Iter.remaining(it: ImageI32Iter) -> u64 { (it.data.len() - it.pos) / 4u64 }
+
+@inline(always)
+pub fn ImageI32Iter.get(it: ImageI32Iter, index: u64) -> i32 fails { FitsError } {
+    let total: u64 = it.len()
+    if index >= total {
+        fail .IndexOutOfBounds { index, len: total }
+    }
+    std.bytes.load_i32_be(it.data, index * 4u64)
+}
+
+/// Zero-allocation iterator over `BITPIX = 64` big-endian signed 64-bit integer pixels.
+@derive(Copy)
+pub struct ImageI64Iter {
+    priv data: [u8]
+    priv pos: u64
+}
+
+@inline(always)
+pub fn ImageI64Iter.next(mut it: ImageI64Iter) -> Option<i64> {
+    if it.pos + 8u64 > it.data.len() {
+        return .None
+    }
+    let v: i64 = std.bytes.load_i64_be(it.data, it.pos)
+    it.pos += 8u64
+    .Some(v)
+}
+
+@inline(always)
+pub fn ImageI64Iter.len(it: ImageI64Iter) -> u64 { it.data.len() / 8u64 }
+
+@inline(always)
+pub fn ImageI64Iter.remaining(it: ImageI64Iter) -> u64 { (it.data.len() - it.pos) / 8u64 }
+
+@inline(always)
+pub fn ImageI64Iter.get(it: ImageI64Iter, index: u64) -> i64 fails { FitsError } {
+    let total: u64 = it.len()
+    if index >= total {
+        fail .IndexOutOfBounds { index, len: total }
+    }
+    std.bytes.load_i64_be(it.data, index * 8u64)
+}
+
+/// Zero-allocation iterator over `BITPIX = -32` big-endian IEEE 754 `f32` pixels.
+@derive(Copy)
+pub struct ImageF32Iter {
+    priv data: [u8]
+    priv pos: u64
+}
+
+@inline(always)
+pub fn ImageF32Iter.next(mut it: ImageF32Iter) -> Option<f32> {
+    if it.pos + 4u64 > it.data.len() {
+        return .None
+    }
+    let bits: u32 = std.bytes.load_u32_be(it.data, it.pos)
+    it.pos += 4u64
+    .Some(std.f32.from_bits(bits))
+}
+
+@inline(always)
+pub fn ImageF32Iter.len(it: ImageF32Iter) -> u64 { it.data.len() / 4u64 }
+
+@inline(always)
+pub fn ImageF32Iter.remaining(it: ImageF32Iter) -> u64 { (it.data.len() - it.pos) / 4u64 }
+
+@inline(always)
+pub fn ImageF32Iter.get(it: ImageF32Iter, index: u64) -> f32 fails { FitsError } {
+    let total: u64 = it.len()
+    if index >= total {
+        fail .IndexOutOfBounds { index, len: total }
+    }
+    std.f32.from_bits(std.bytes.load_u32_be(it.data, index * 4u64))
+}
+
+/// Zero-allocation iterator over `BITPIX = -64` big-endian IEEE 754 `f64` pixels.
+@derive(Copy)
+pub struct ImageF64Iter {
+    priv data: [u8]
+    priv pos: u64
+}
+
+@inline(always)
+pub fn ImageF64Iter.next(mut it: ImageF64Iter) -> Option<f64> {
+    if it.pos + 8u64 > it.data.len() {
+        return .None
+    }
+    let bits: u64 = std.bytes.load_u64_be(it.data, it.pos)
+    it.pos += 8u64
+    .Some(std.f64.from_bits(bits))
+}
+
+@inline(always)
+pub fn ImageF64Iter.len(it: ImageF64Iter) -> u64 { it.data.len() / 8u64 }
+
+@inline(always)
+pub fn ImageF64Iter.remaining(it: ImageF64Iter) -> u64 { (it.data.len() - it.pos) / 8u64 }
+
+@inline(always)
+pub fn ImageF64Iter.get(it: ImageF64Iter, index: u64) -> f64 fails { FitsError } {
+    let total: u64 = it.len()
+    if index >= total {
+        fail .IndexOutOfBounds { index, len: total }
+    }
+    std.f64.from_bits(std.bytes.load_u64_be(it.data, index * 8u64))
+}
+
+// ---------------------------------------------------------------------------
+// ImagePixels & ImageView
+// ---------------------------------------------------------------------------
+
+/// Tagged union of all 6 zero-allocation FITS image pixel iterators.
+@derive(Copy)
+pub enum ImagePixels {
+    U8(ImageU8Iter)
+    I16(ImageI16Iter)
+    I32(ImageI32Iter)
+    I64(ImageI64Iter)
+    F32(ImageF32Iter)
+    F64(ImageF64Iter)
+}
+
+/// Zero-copy view over a Primary or Image Extension HDU.
+@derive(Copy)
+pub struct ImageView {
+    /// Header view containing `BITPIX`, `NAXIS`, `NAXISn`, `BSCALE`, and `BZERO`.
+    pub header: HeaderView
+    /// Exact big-endian pixel byte slice (`num_pixels * bitpix.byte_size()` bytes).
+    pub data: [u8]
+}
+
+/// Obtain an `ImageView` from a Primary or Image Extension `HduView`.
+pub fn ImageView.from_hdu(hdu: HduView) -> ImageView from { hdu } fails { FitsError } {
+    match hdu.header.kind {
+        .Primary | .Image => {
+            let pixel_bytes: u64 = checked_mul_u64(hdu.header.num_pixels, hdu.header.bitpix.byte_size())?
+            if pixel_bytes > hdu.data.len() {
+                fail .DataOutOfBounds {
+                    offset: hdu.data_offset,
+                    length: pixel_bytes,
+                    available: hdu.data.len(),
+                }
+            }
+            ImageView {
+                header: hdu.header,
+                data: hdu.data[0u64..pixel_bytes],
+            }
+        }
+        .BinTable | .AsciiTable => fail .BitpixMismatch,
+    }
+}
+
+/// Convenience helper returning `.Some(ImageView)` if this HDU is a Primary or Image Extension.
+pub fn HduView.as_image(hdu: HduView) -> Option<ImageView> from { hdu } {
+    match hdu.header.kind {
+        .Primary | .Image => {
+            let pixel_bytes: u64 = hdu.header.num_pixels * hdu.header.bitpix.byte_size()
+            if pixel_bytes <= hdu.data.len() {
+                .Some(ImageView {
+                    header: hdu.header,
+                    data: hdu.data[0u64..pixel_bytes],
+                })
+            } else {
+                .None
+            }
+        }
+        .BinTable | .AsciiTable => .None,
+    }
+}
+
+@inline(always)
+pub fn ImageView.bitpix(img: ImageView) -> Bitpix { img.header.bitpix }
+
+@inline(always)
+pub fn ImageView.naxis(img: ImageView) -> u32 { img.header.naxis }
+
+@inline(always)
+pub fn ImageView.num_pixels(img: ImageView) -> u64 { img.header.num_pixels }
+
+@inline(always)
+pub fn ImageView.bscale(img: ImageView) -> f64 { img.header.bscale }
+
+@inline(always)
+pub fn ImageView.bzero(img: ImageView) -> f64 { img.header.bzero }
+
+@inline(always)
+pub fn ImageView.has_scaling(img: ImageView) -> bool { img.header.has_scaling() }
+
+/// Apply physical value scaling (`BZERO + BSCALE * raw_val`) per NASA FITS 4.0 §5.2.5.
+@inline(always)
+pub fn ImageView.scale_value(img: ImageView, raw_val: f64) -> f64 {
+    if img.header.has_scaling() {
+        img.header.bzero + img.header.bscale * raw_val
+    } else {
+        raw_val
+    }
+}
+
+@inline(always)
+pub fn ImageView.pixels_u8(img: ImageView) -> ImageU8Iter from { img } fails { FitsError } {
+    if img.header.bitpix != .U8 { fail .BitpixMismatch }
+    ImageU8Iter { data: img.data, pos: 0u64 }
+}
+
+@inline(always)
+pub fn ImageView.pixels_i16(img: ImageView) -> ImageI16Iter from { img } fails { FitsError } {
+    if img.header.bitpix != .I16 { fail .BitpixMismatch }
+    ImageI16Iter { data: img.data, pos: 0u64 }
+}
+
+@inline(always)
+pub fn ImageView.pixels_i32(img: ImageView) -> ImageI32Iter from { img } fails { FitsError } {
+    if img.header.bitpix != .I32 { fail .BitpixMismatch }
+    ImageI32Iter { data: img.data, pos: 0u64 }
+}
+
+@inline(always)
+pub fn ImageView.pixels_i64(img: ImageView) -> ImageI64Iter from { img } fails { FitsError } {
+    if img.header.bitpix != .I64 { fail .BitpixMismatch }
+    ImageI64Iter { data: img.data, pos: 0u64 }
+}
+
+@inline(always)
+pub fn ImageView.pixels_f32(img: ImageView) -> ImageF32Iter from { img } fails { FitsError } {
+    if img.header.bitpix != .F32 { fail .BitpixMismatch }
+    ImageF32Iter { data: img.data, pos: 0u64 }
+}
+
+@inline(always)
+pub fn ImageView.pixels_f64(img: ImageView) -> ImageF64Iter from { img } fails { FitsError } {
+    if img.header.bitpix != .F64 { fail .BitpixMismatch }
+    ImageF64Iter { data: img.data, pos: 0u64 }
+}
+
+/// Dispatch to the typed zero-allocation pixel iterator matching `header.bitpix`.
+@inline(always)
+pub fn ImageView.pixels(img: ImageView) -> ImagePixels from { img } {
+    match img.header.bitpix {
+        .U8 => .U8(ImageU8Iter { data: img.data, pos: 0u64 }),
+        .I16 => .I16(ImageI16Iter { data: img.data, pos: 0u64 }),
+        .I32 => .I32(ImageI32Iter { data: img.data, pos: 0u64 }),
+        .I64 => .I64(ImageI64Iter { data: img.data, pos: 0u64 }),
+        .F32 => .F32(ImageF32Iter { data: img.data, pos: 0u64 }),
+        .F64 => .F64(ImageF64Iter { data: img.data, pos: 0u64 }),
+    }
+}
+
+/// Decode every pixel of this image (any of the 6 `BITPIX` types) into caller-supplied
+/// `dst: [f64]` with 0 heap allocations, optionally applying `BZERO + BSCALE * raw`.
+/// Returns the exact number of pixels written (`img.num_pixels()`).
+pub fn ImageView.decode_f64_into(
+    img: ImageView,
+    mut dst: [f64],
+    apply_scaling: bool,
+) -> u64 fails { FitsError } {
+    let count: u64 = img.header.num_pixels
+    if dst.len() < count {
+        fail .OutputBufferTooSmall { needed: count, available: dst.len() }
+    }
+    let scale: bool = apply_scaling && img.header.has_scaling()
+    let bscale: f64 = img.header.bscale
+    let bzero: f64 = img.header.bzero
+    let i: u64 = 0u64
+
+    match img.header.bitpix {
+        .U8 => {
+            while i < count {
+                let raw: f64 = img.data[i].to_f64()
+                dst[i] = if scale { bzero + bscale * raw } else { raw }
+                i += 1u64
+            }
+        }
+        .I16 => {
+            while i < count {
+                let raw: f64 = std.bytes.load_i16_be(img.data, i * 2u64).to_f64()
+                dst[i] = if scale { bzero + bscale * raw } else { raw }
+                i += 1u64
+            }
+        }
+        .I32 => {
+            while i < count {
+                let raw: f64 = std.bytes.load_i32_be(img.data, i * 4u64).to_f64()
+                dst[i] = if scale { bzero + bscale * raw } else { raw }
+                i += 1u64
+            }
+        }
+        .I64 => {
+            while i < count {
+                let raw: f64 = std.bytes.load_i64_be(img.data, i * 8u64).to_f64()
+                dst[i] = if scale { bzero + bscale * raw } else { raw }
+                i += 1u64
+            }
+        }
+        .F32 => {
+            while i < count {
+                let raw: f64 = std.f32.from_bits(std.bytes.load_u32_be(img.data, i * 4u64)).to_f64()
+                dst[i] = if scale { bzero + bscale * raw } else { raw }
+                i += 1u64
+            }
+        }
+        .F64 => {
+            while i < count {
+                let raw: f64 = std.f64.from_bits(std.bytes.load_u64_be(img.data, i * 8u64))
+                dst[i] = if scale { bzero + bscale * raw } else { raw }
+                i += 1u64
+            }
+        }
+    }
+    count
+}

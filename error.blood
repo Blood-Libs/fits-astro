@@ -1,0 +1,345 @@
+/// Zero-allocation error taxonomy (`FitsError`), FITS 4.0 structural constants,
+/// checked arithmetic, ASCII slice utilities, and zero-alloc FITS integer/float
+/// parsers shared across `header.blood`, `image.blood`, `table.blood`, and `writer.blood`.
+///
+/// Every error variant is `@derive(Copy, Eq, Show)` so zero-allocation readers and
+/// `@budget(max_heap_allocs: 0)` callers remain heap-free on both success and error paths.
+namespace fits_astro
+
+/// Mandatory NASA FITS 4.0 logical block size in bytes (`36 × 80`).
+pub const FITS_BLOCK_SIZE: u64 = 2880u64
+
+/// Fixed byte length of one FITS 4.0 ASCII header keyword record ("card").
+pub const FITS_CARD_SIZE: u64 = 80u64
+
+/// Number of 80-byte cards in a single 2,880-byte FITS header block.
+pub const FITS_CARDS_PER_BLOCK: u64 = 36u64
+
+/// Maximum number of image dimensions stored inline inside `HeaderView` (`NAXIS1..=NAXIS8`).
+pub const FITS_MAX_INLINE_AXES: u64 = 8u64
+
+/// Maximum number of table columns stored inline inside zero-alloc table schemas.
+pub const FITS_MAX_INLINE_COLS: u64 = 64u64
+
+/// Required keyword identifiers reported inside `FitsError.MissingRequiredKeyword`.
+pub const REQ_KW_BITPIX: u8 = 1u8
+pub const REQ_KW_NAXIS: u8 = 2u8
+pub const REQ_KW_NAXIS_N: u8 = 3u8
+pub const REQ_KW_PCOUNT: u8 = 4u8
+pub const REQ_KW_GCOUNT: u8 = 5u8
+pub const REQ_KW_TFIELDS: u8 = 6u8
+pub const REQ_KW_TFORM: u8 = 7u8
+pub const REQ_KW_TBCOL: u8 = 8u8
+
+/// All recoverable parsing, validation, decoding, and writing errors for NASA FITS 4.0 files.
+@derive(Copy, Eq, Show)
+pub enum FitsError {
+    /// Input buffer ended before the required byte count was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Checked unsigned integer arithmetic overflowed `u64` or format bounds.
+    IntegerOverflow
+    /// Primary HDU did not start with the mandatory `SIMPLE` keyword card.
+    MissingSimple
+    /// Primary HDU `SIMPLE` card did not have logical value `T`.
+    InvalidSimpleValue
+    /// Extension HDU did not start with the mandatory `XTENSION` keyword card.
+    MissingXtension
+    /// Extension HDU `XTENSION` value was not one of `IMAGE`, `IUEIMAGE`, `BINTABLE`, or `TABLE`.
+    UnsupportedXtension
+    /// Header reached end-of-buffer before encountering an `END` card.
+    MissingEndCard
+    /// Mandatory structural keyword (`REQ_KW_*`) was absent from the HDU header.
+    MissingRequiredKeyword { pub code: u8 }
+    /// `BITPIX` was not one of `8`, `16`, `32`, `64`, `-32`, or `-64`.
+    InvalidBitpix { pub value: i64 }
+    /// `NAXIS` or an axis length `NAXISn` was negative or exceeded FITS bounds (`0..=999` axes).
+    InvalidNaxis { pub value: i64 }
+    /// An 80-byte card violated FITS value/comment syntax at `offset`.
+    InvalidCardSyntax { pub offset: u64 }
+    /// A quoted string card was missing its closing `'` delimiter at `offset`.
+    InvalidStringQuote { pub offset: u64 }
+    /// An integer or floating-point literal failed to parse at `offset`.
+    InvalidNumber { pub offset: u64 }
+    /// A complex literal `(real, imag)` was malformed at `offset`.
+    InvalidComplex { pub offset: u64 }
+    /// Table header violated mandatory constraints (`BITPIX=8`, `NAXIS=2`, `GCOUNT=1`, `NAXIS1` sum, etc.).
+    InvalidTableHeader
+    /// `TFORMn` descriptor for 1-based column `field` was missing or syntactically invalid.
+    InvalidTForm { pub field: u32 }
+    /// `TBCOLn` starting column for 1-based ASCII table column `field` was missing or out of bounds.
+    InvalidTbcol { pub field: u32 }
+    /// Computed HDU data unit byte range extended beyond the file buffer.
+    DataOutOfBounds { pub offset: u64, pub length: u64, pub available: u64 }
+    /// Variable-length array heap slice (`P`/`Q` descriptor) extended beyond the table heap.
+    HeapOutOfBounds { pub offset: u64, pub length: u64, pub available: u64 }
+    /// Requested typed image/table access did not match the declared `BITPIX` or column type.
+    BitpixMismatch
+    /// Caller-supplied output buffer was smaller than required.
+    OutputBufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Requested pixel, row, column, or element index was out of range.
+    IndexOutOfBounds { pub index: u64, pub len: u64 }
+    /// Table has more columns than `FITS_MAX_INLINE_COLS`; use the allocating `parse_schema_vec` path.
+    TooManyInlineCols { pub count: u32, pub max: u32 }
+    /// Writer received invalid header/data dimensions, non-ASCII keyword, or mismatched payload length.
+    InvalidWriterInput
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Checked Arithmetic
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { FitsError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { FitsError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Overflow-safe ceiling division `ceil(n / d)` for positive `d`.
+@inline(always)
+pub fn div_ceil_u64(n: u64, d: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    ((n - 1u64) / d) + 1u64
+}
+
+/// Round `val` up to the next multiple of `FITS_BLOCK_SIZE` (`2,880` bytes).
+@inline(always)
+pub fn align_up_2880(val: u64) -> u64 fails { FitsError } {
+    let rem: u64 = val % FITS_BLOCK_SIZE
+    if rem == 0u64 {
+        return val
+    }
+    checked_add_u64(val, FITS_BLOCK_SIZE - rem)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc ASCII & Slice Helpers
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation byte slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive byte slice equality.
+@inline(always)
+pub fn slice_eq_ascii_ci(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let ca: u8 = ascii_upper(a[i])
+        let cb: u8 = ascii_upper(b[i])
+        if ca != cb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+pub fn ascii_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+@inline(always)
+pub fn is_ascii_space(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x0Cu8
+}
+
+/// Trim leading ASCII whitespace zero-copy.
+@inline(always)
+pub fn trim_ascii_start(s: [u8]) -> [u8] from { s } {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n && is_ascii_space(s[i]) {
+        i += 1u64
+    }
+    s[i..n]
+}
+
+/// Trim trailing ASCII whitespace zero-copy.
+@inline(always)
+pub fn trim_ascii_end(s: [u8]) -> [u8] from { s } {
+    let end: u64 = s.len()
+    while end > 0u64 && is_ascii_space(s[end - 1u64]) {
+        end -= 1u64
+    }
+    s[0u64..end]
+}
+
+/// Trim leading and trailing ASCII whitespace zero-copy.
+@inline(always)
+pub fn trim_ascii(s: [u8]) -> [u8] from { s } {
+    trim_ascii_end(trim_ascii_start(s))
+}
+
+/// Trim trailing ASCII `0x20` blanks only (exact FITS string trimming rule).
+@inline(always)
+pub fn trim_fits_spaces_end(s: [u8]) -> [u8] from { s } {
+    let end: u64 = s.len()
+    while end > 0u64 && s[end - 1u64] == 0x20u8 {
+        end -= 1u64
+    }
+    s[0u64..end]
+}
+
+/// Parse an unsigned decimal integer strictly from ASCII digits (`0..=9`), zero-alloc.
+@inline(always)
+pub fn parse_u64_digits(s: [u8]) -> Option<u64> {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Match an indexed FITS keyword like `"NAXIS1"` or `"TFORM12"` against `prefix` (e.g. `"TFORM"`).
+/// Returns `.Some(n)` for `1 <= n <= 999` with no leading zeros (e.g. `"TFORM0"` returns `.None`).
+@inline(always)
+pub fn match_indexed_keyword(kw: [u8], prefix: [u8]) -> Option<u32> {
+    let pn: u64 = prefix.len()
+    let kn: u64 = kw.len()
+    if kn <= pn {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < pn {
+        if kw[i] != prefix[i] {
+            return .None
+        }
+        i += 1u64
+    }
+    // FITS 4.0 indexed keywords use positive integers 1..=999 without leading zeros.
+    if kw[pn] == 48u8 {
+        return .None
+    }
+    let idx: u64 = parse_u64_digits(kw[pn..kn])?
+    if idx == 0u64 || idx > 999u64 {
+        return .None
+    }
+    .Some(idx.to_u32())
+}
+
+/// True if `s` (already trimmed) has strictly optional `+`/`-` followed by one or more ASCII digits.
+@inline(always)
+pub fn is_plain_int_token(s: [u8]) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = if s[0u64] == 43u8 || s[0u64] == 45u8 { 1u64 } else { 0u64 }
+    if i >= n {
+        return false
+    }
+    while i < n {
+        if s[i] < 48u8 || s[i] > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation FITS signed 64-bit integer parser (optional leading `+`/`-`, trims ASCII spaces).
+@inline(always)
+pub fn parse_fits_i64(raw: [u8], offset: u64) -> i64 fails { FitsError } {
+    let s: [u8] = trim_ascii(raw)
+    if !is_plain_int_token(s) {
+        fail .InvalidNumber { offset }
+    }
+    std.num.parse_i64_bytes(s) catch {
+        std.Malformed { .. } | std.Overflow => fail .InvalidNumber { offset },
+    }
+}
+
+/// Zero-allocation FITS 64-bit floating-point parser supporting standard IEEE decimal notation
+/// and Fortran `D`/`d` exponent notation (FITS 4.0 §4.2.4), rejecting `inf`/`nan` keywords.
+pub fn parse_fits_f64(raw: [u8], offset: u64) -> f64 fails { FitsError } {
+    let s: [u8] = trim_ascii(raw)
+    let n: u64 = s.len()
+    if n == 0u64 {
+        fail .InvalidNumber { offset }
+    }
+    // Reject non-numeric keywords (`inf`, `nan`, etc.): first char after optional sign must be digit or `.`.
+    let start: u64 = if s[0u64] == 43u8 || s[0u64] == 45u8 { 1u64 } else { 0u64 }
+    if start >= n {
+        fail .InvalidNumber { offset }
+    }
+    let c0: u8 = s[start]
+    if !((c0 >= 48u8 && c0 <= 57u8) || c0 == 46u8) {
+        fail .InvalidNumber { offset }
+    }
+    // Fast scan to detect Fortran 'D'/'d' exponent (or leading/trailing dot edge cases).
+    let has_d: bool = false
+    let i: u64 = start
+    while i < n {
+        let b: u8 = s[i]
+        if b == 68u8 || b == 100u8 {
+            has_d = true
+        }
+        i += 1u64
+    }
+    if !has_d {
+        return std.num.parse_f64_bytes(s) catch {
+            std.Malformed { .. } => fail .InvalidNumber { offset },
+        }
+    }
+    // Normalize 'D'/'d' -> 'E' in a stack buffer (0 heap allocations; FITS value fields <= 70 bytes).
+    if n > 80u64 {
+        fail .InvalidNumber { offset }
+    }
+    let buf: [u8; 80] = [0u8; 80]
+    let j: u64 = 0u64
+    while j < n {
+        let b: u8 = s[j]
+        buf[j] = if b == 68u8 || b == 100u8 { 69u8 } else { b }
+        j += 1u64
+    }
+    std.num.parse_f64_bytes(buf[0u64..n]) catch {
+        std.Malformed { .. } => fail .InvalidNumber { offset },
+    }
+}

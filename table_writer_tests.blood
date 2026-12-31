@@ -1,0 +1,454 @@
+/// Comprehensive unit tests for FITS 4.0 Binary Tables (`BINTABLE`, all TFORMn codes
+/// including `X` bit arrays and `P`/`Q` variable-length heap descriptors), ASCII Tables
+/// (`TABLE`, `TBCOLn`/`TFORMn` `Aw`/`Iw`/`Fw.d`/`Ew.d`/`Dw.d` with implied decimals),
+/// and FITS 32-bit 1's-complement `DATASUM`/`CHECKSUM` verification.
+namespace fits_astro
+
+test "bintable_all_tform_types_and_heap_pq" {
+    // Columns:
+    //  1: FLAG   (L)        = 1 B
+    //  2: BITS   (12X)      = 2 B (12 bits MSB-first)
+    //  3: RAWB   (2B)       = 2 B
+    //  4: SHORT  (I)        = 2 B
+    //  5: INT32  (J)        = 4 B
+    //  6: ID64   (K)        = 8 B
+    //  7: NAME   (10A)      = 10 B
+    //  8: MAG    (E)        = 4 B
+    //  9: RA     (D)        = 8 B
+    // 10: CF32   (C)        = 8 B
+    // 11: CF64   (M)        = 16 B
+    // 12: VAR32  (1PJ(4))   = 8 B  (count: u32, offset: u32)
+    // 13: VAR64  (1QD(3))   = 16 B (count: u64, offset: u64)
+    // Total row_width = 1 + 2 + 2 + 2 + 4 + 8 + 10 + 4 + 8 + 8 + 16 + 8 + 16 = 89 bytes
+    let row_width: u64 = 89u64
+    let num_rows: u64 = 2u64
+
+    // Build heap:
+    // Row 0 VAR32 (3 x i32 BE) at heap offset 0 (12 B)
+    // Row 0 VAR64 (2 x f64 BE) at heap offset 12 (16 B)
+    // Row 1 VAR32 (0 elems)    at heap offset 28
+    // Row 1 VAR64 (1 x f64 BE) at heap offset 28 (8 B)
+    // Plus 4-byte intentional gap before THEAP to test explicit THEAP!
+    let main_len: u64 = row_width * num_rows // 178
+    let theap_gap: u64 = 6u64
+    let theap: u64 = main_len + theap_gap // 184
+    let heap_len: u64 = 36u64
+    let pcount: u64 = theap_gap + heap_len // 42
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(main_len + pcount)
+
+    // -- Row 0 --
+    buf.push_byte(84u8)                         // L: 'T' -> Some(true)
+    buf.push_byte(0b1010_0101u8)                // 12X byte 0: bits 0,2,5,7 = 1
+    buf.push_byte(0b1100_0000u8)                // 12X byte 1: bits 8,9 = 1, bits 10,11 = 0
+    buf.push_byte(11u8); buf.push_byte(222u8)   // 2B
+    buf.push_u16_be((-1234i16).to_u16())        // I
+    buf.push_u32_be((-987654i32).to_u32())      // J
+    buf.push_u64_be(4200000000123i64.to_u64())  // K
+    buf.push_bytes("Sirius A  ")                // 10A
+    buf.push_u32_be((-1.46f32).to_bits())       // E
+    buf.push_u64_be(101.287155f64.to_bits())    // D
+    buf.push_u32_be(1.5f32.to_bits())           // C.re
+    buf.push_u32_be((-2.5f32).to_bits())        // C.im
+    buf.push_u64_be(3.25f64.to_bits())          // M.re
+    buf.push_u64_be((-4.75f64).to_bits())       // M.im
+    buf.push_u32_be(3u32); buf.push_u32_be(0u32)    // 1PJ(4): 3 i32s at offset 0
+    buf.push_u64_be(2u64); buf.push_u64_be(12u64)   // 1QD(3): 2 f64s at offset 12
+
+    // -- Row 1 --
+    buf.push_byte(70u8)                         // L: 'F' -> Some(false)
+    buf.push_byte(0b0000_1111u8)                // 12X byte 0: bits 4,5,6,7 = 1
+    buf.push_byte(0b0010_0000u8)                // 12X byte 1: bit 10 = 1
+    buf.push_byte(0u8); buf.push_byte(255u8)    // 2B
+    buf.push_u16_be(30000i16.to_u16())          // I
+    buf.push_u32_be(777777i32.to_u32())         // J
+    buf.push_u64_be((-999i64).to_u64())         // K
+    buf.push_bytes("Vega\0     ")               // 10A with NUL terminator
+    buf.push_u32_be(0.03f32.to_bits())          // E
+    buf.push_u64_be(279.234735f64.to_bits())    // D
+    buf.push_u32_be(0.0f32.to_bits())           // C.re
+    buf.push_u32_be(8.0f32.to_bits())           // C.im
+    buf.push_u64_be((-10.5f64).to_bits())       // M.re
+    buf.push_u64_be(20.125f64.to_bits())        // M.im
+    buf.push_u32_be(0u32); buf.push_u32_be(28u32)   // 1PJ(4): empty array
+    buf.push_u64_be(1u64); buf.push_u64_be(28u64)   // 1QD(3): 1 f64 at offset 28
+
+    // Gap bytes before THEAP
+    let g: u64 = 0u64
+    while g < theap_gap {
+        buf.push_byte(0xAAu8)
+        g += 1u64
+    }
+
+    // Heap payload (36 B)
+    buf.push_u32_be(10i32.to_u32())
+    buf.push_u32_be((-20i32).to_u32())
+    buf.push_u32_be(30i32.to_u32())
+    buf.push_u64_be(1.125f64.to_bits())
+    buf.push_u64_be((-2.625f64).to_bits())
+    buf.push_u64_be(99.5f64.to_bits())
+
+    let w: FitsWriter = FitsWriter.new()
+    let ph: FitsHeaderBuilder = FitsHeaderBuilder.primary(.U8, [])?
+    ph.card_logical("EXTEND", true, .None)?
+    w.write_image_u8(move ph, [], true)?
+
+    let bh: FitsHeaderBuilder = FitsHeaderBuilder.bintable_ext(row_width, num_rows, pcount, 13u32)?
+    bh.card_int("THEAP", theap.to_i64(), .Some("offset to heap"))?
+    bh.card_bintable_col(1u32, "L", .Some("FLAG"), .None)?
+    bh.card_bintable_col(2u32, "12X", .Some("BITS"), .None)?
+    bh.card_bintable_col(3u32, "2B", .Some("RAWB"), .None)?
+    bh.card_bintable_col(4u32, "I", .Some("SHORT"), .None)?
+    bh.card_bintable_col(5u32, "J", .Some("INT32"), .None)?
+    bh.card_bintable_col(6u32, "K", .Some("ID64"), .None)?
+    bh.card_bintable_col(7u32, "10A", .Some("NAME"), .None)?
+    bh.card_bintable_col(8u32, "E", .Some("MAG"), .Some("mag"))?
+    bh.card_bintable_col(9u32, "D", .Some("RA"), .Some("deg"))?
+    bh.card_bintable_col(10u32, "C", .Some("CF32"), .None)?
+    bh.card_bintable_col(11u32, "M", .Some("CF64"), .None)?
+    bh.card_bintable_col(12u32, "1PJ(4)", .Some("VAR32"), .None)?
+    bh.card_bintable_col(13u32, "1QD(3)", .Some("VAR64"), .None)?
+    w.write_bintable(move bh, buf.view_of(), true)?
+
+    let fits_bytes: Vec<u8> = w.finish()?
+    let fv: FitsView = FitsView.parse(fits_bytes.view_of())?
+    let .Some(hdu) = fv.get_hdu(1u64)? else { assert false; return () }
+    assert verify_hdu_datasum(hdu)? == .Some(true) && verify_hdu_checksum(hdu)
+
+    // Verify indexed keyword lookups
+    assert hdu.header.tunit(8u32)? is .Some(u8s) && u8s.eq_bytes("mag")
+    assert hdu.header.ttype(7u32)? is .Some(t7s) && t7s.eq_bytes("NAME")
+    assert hdu.header.tform(12u32)? is .Some(f12) && f12.eq_bytes("1PJ(4)")
+
+    let bt: BinTableView = BinTableView.from_hdu(hdu)?
+    let schema: BinTableSchema = bt.parse_schema()?
+    assert schema.col_count == 13u32 && schema.row_width == 89u64
+
+    let rit: BinTableRowIter = bt.rows()
+    assert rit.remaining() == 2u64
+
+    // Validate Row 0
+    let .Some(r0) = rit.next() else { assert false; return () }
+    assert r0.read_logical(schema.get(0u32)?, 0u64)? == .Some(true)
+    assert r0.read_bit(schema.get(1u32)?, 0u64)? == true
+    assert r0.read_bit(schema.get(1u32)?, 1u64)? == false
+    assert r0.read_bit(schema.get(1u32)?, 2u64)? == true
+    assert r0.read_bit(schema.get(1u32)?, 8u64)? == true
+    assert r0.read_bit(schema.get(1u32)?, 9u64)? == true
+    assert r0.read_bit(schema.get(1u32)?, 11u64)? == false
+    assert r0.read_u8(schema.get(2u32)?, 0u64)? == 11u8 && r0.read_u8(schema.get(2u32)?, 1u64)? == 222u8
+    assert r0.read_i16(schema.get(3u32)?, 0u64)? == -1234i16
+    assert r0.read_i32(schema.get(4u32)?, 0u64)? == -987654i32
+    assert r0.read_i64(schema.get(5u32)?, 0u64)? == 4200000000123i64
+    assert slice_eq(r0.read_str_trimmed(schema.get(6u32)? )?, "Sirius A")
+    assert r0.read_f32(schema.get(7u32)?, 0u64)?.to_bits() == (-1.46f32).to_bits()
+    assert r0.read_f64(schema.get(8u32)?, 0u64)?.to_bits() == 101.287155f64.to_bits()
+    let (c0r, c0i): (f32, f32) = r0.read_complex_f32(schema.get(9u32)?, 0u64)?
+    assert c0r.to_bits() == 1.5f32.to_bits() && c0i.to_bits() == (-2.5f32).to_bits()
+    let (m0r, m0i): (f64, f64) = r0.read_complex_f64(schema.get(10u32)?, 0u64)?
+    assert m0r.to_bits() == 3.25f64.to_bits() && m0i.to_bits() == (-4.75f64).to_bits()
+
+    // Check P and Q heap arrays on Row 0
+    let (d0p, b0p): (VarArrayDesc, [u8]) = r0.read_var_array_bytes(schema.get(11u32)?)?
+    assert d0p.count == 3u64 && d0p.elem_kind == .I32 && b0p.len() == 12u64
+    assert std.bytes.load_i32_be(b0p, 0u64) == 10i32
+    assert std.bytes.load_i32_be(b0p, 4u64) == -20i32
+    assert std.bytes.load_i32_be(b0p, 8u64) == 30i32
+
+    let (d0q, b0q): (VarArrayDesc, [u8]) = r0.read_var_array_bytes(schema.get(12u32)?)?
+    assert d0q.count == 2u64 && d0q.elem_kind == .F64 && b0q.len() == 16u64
+    assert std.f64.from_bits(std.bytes.load_u64_be(b0q, 0u64)).to_bits() == 1.125f64.to_bits()
+    assert std.f64.from_bits(std.bytes.load_u64_be(b0q, 8u64)).to_bits() == (-2.625f64).to_bits()
+
+    // Validate Row 1
+    let .Some(r1) = rit.next() else { assert false; return () }
+    assert r1.read_logical(schema.get(0u32)?, 0u64)? == .Some(false)
+    assert r1.read_bit(schema.get(1u32)?, 10u64)? == true
+    assert slice_eq(r1.read_str_trimmed(schema.get(6u32)?)?, "Vega")
+    let (d1p, b1p): (VarArrayDesc, [u8]) = r1.read_var_array_bytes(schema.get(11u32)?)?
+    assert d1p.count == 0u64 && b1p.len() == 0u64
+    let (d1q, b1q): (VarArrayDesc, [u8]) = r1.read_var_array_bytes(schema.get(12u32)?)?
+    assert d1q.count == 1u64 && b1q.len() == 8u64
+    assert std.f64.from_bits(std.bytes.load_u64_be(b1q, 0u64)).to_bits() == 99.5f64.to_bits()
+    assert rit.next() is .None
+}
+
+test "bintable_wide_70_columns_parse_schema_vec" {
+    // 70 columns of 'I' (2 B each) -> 140 bytes/row (exceeds inline 64-col cap)
+    let cols: u32 = 70u32
+    let row_w: u64 = 140u64
+    let row_data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(row_w)
+    let i: u64 = 0u64
+    while i < 70u64 {
+        row_data.push_u16_be((i.to_i64() - 35i64).to_i16().to_u16())
+        i += 1u64
+    }
+    let w: FitsWriter = FitsWriter.new()
+    let ph: FitsHeaderBuilder = FitsHeaderBuilder.primary(.U8, [])?
+    w.write_image_u8(move ph, [], false)?
+
+    let bh: FitsHeaderBuilder = FitsHeaderBuilder.bintable_ext(row_w, 1u64, 0u64, cols)?
+    let c: u32 = 1u32
+    while c <= cols {
+        bh.card_bintable_col(c, "I", .None, .None)?
+        c += 1u32
+    }
+    w.write_bintable(move bh, row_data.view_of(), false)?
+    let raw: Vec<u8> = w.finish()?
+
+    let fv: FitsView = FitsView.parse(raw.view_of())?
+    let .Some(hdu) = fv.get_hdu(1u64)? else { assert false; return () }
+    let bt: BinTableView = BinTableView.from_hdu(hdu)?
+
+    // Inline parse_schema cleanly fails with TooManyInlineCols
+    let too_many: bool = {
+        let _ = bt.parse_schema()?
+        false
+    } catch {
+        FitsError.TooManyInlineCols { count: 70u32, max: 64u32 } => true,
+        e => fail e,
+    }
+    assert too_many
+
+    // parse_schema_vec handles arbitrary 1..=999 columns
+    let vec_cols: Vec<BinColSpec> = bt.parse_schema_vec()?
+    assert vec_cols.len() == 70u64
+    let r0: BinTableRow = bt.row(0u64)?
+    assert r0.read_i16(vec_cols[0u64], 0u64)? == -35i16
+    assert r0.read_i16(vec_cols[69u64], 0u64)? == 34i16
+}
+
+test "asciitable_all_tforms_and_implied_decimals" {
+    // Row width = 56 ASCII characters:
+    //  col 1: TBCOL1=1,  TFORM1='A10'   (bytes 0..10)
+    //  col 2: TBCOL2=12, TFORM2='I6'    (bytes 11..17)
+    //  col 3: TBCOL3=19, TFORM3='F10.2' (bytes 18..28) -> tests explicit '.' AND implied decimal!
+    //  col 4: TBCOL4=30, TFORM4='E12.4' (bytes 29..41)
+    //  col 5: TBCOL5=43, TFORM5='D14.6' (bytes 42..56) -> Fortran D exponent!
+    let row0: str = "M31         +1024    1234.50  -1.2500E+02  +3.141593D+00"
+    let row1: str = "M42           -42      12345  +5.0000E-01  -2.500000D-02"
+    assert row0.len() == 56u64 && row1.len() == 56u64
+
+    let rows_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(112u64)
+    rows_buf.push_bytes(row0)
+    rows_buf.push_bytes(row1)
+
+    let w: FitsWriter = FitsWriter.new()
+    let ph: FitsHeaderBuilder = FitsHeaderBuilder.primary(.U8, [])?
+    ph.card_logical("EXTEND", true, .None)?
+    w.write_image_u8(move ph, [], true)?
+
+    let ah: FitsHeaderBuilder = FitsHeaderBuilder.asciitable_ext(56u64, 2u64, 5u32)?
+    ah.card_asciitable_col(1u32, 1u64, "A10", .Some("OBJ"), .None)?
+    ah.card_asciitable_col(2u32, 12u64, "I6", .Some("COUNT"), .None)?
+    ah.card_asciitable_col(3u32, 19u64, "F10.2", .Some("FLUX"), .Some("Jy"))?
+    ah.card_asciitable_col(4u32, 30u64, "E12.4", .Some("ERR"), .None)?
+    ah.card_asciitable_col(5u32, 43u64, "D14.6", .Some("RA_RAD"), .Some("rad"))?
+    w.write_asciitable(move ah, rows_buf.view_of(), true)?
+
+    let raw: Vec<u8> = w.finish()?
+    let fv: FitsView = FitsView.parse(raw.view_of())?
+    let .Some(hdu) = fv.get_hdu(1u64)? else { assert false; return () }
+    assert hdu.header.kind == .AsciiTable
+    assert verify_hdu_datasum(hdu)? == .Some(true) && verify_hdu_checksum(hdu)
+    // Verify FITS 4.0 §7.2.4 ASCII space padding past row data
+    assert hdu.data_padded[112u64] == 0x20u8
+
+    let at: AsciiTableView = AsciiTableView.from_hdu(hdu)?
+    let sc: AsciiTableSchema = at.parse_schema()?
+    assert sc.col_count == 5u32
+    assert hdu.header.tbcol(3u32)? == .Some(19u64)
+
+    let it: AsciiTableRowIter = at.rows()
+    let .Some(r0) = it.next() else { assert false; return () }
+    assert slice_eq(r0.field_trimmed(sc.get(0u32)?)?, "M31")
+    assert r0.read_i64(sc.get(1u32)?)? == 1024i64
+    assert r0.read_f64(sc.get(2u32)?)?.to_bits() == 1234.5f64.to_bits()
+    assert r0.read_f64(sc.get(3u32)?)?.to_bits() == (-125.0f64).to_bits()
+    assert r0.read_f64(sc.get(4u32)?)?.to_bits() == 3.141593f64.to_bits()
+
+    let .Some(r1) = it.next() else { assert false; return () }
+    assert slice_eq(r1.field_trimmed(sc.get(0u32)?)?, "M42")
+    assert r1.read_i64(sc.get(1u32)?)? == -42i64
+    // Implied decimal: "12345" with F10.2 -> 123.45!
+    assert r1.read_f64(sc.get(2u32)?)?.to_bits() == 123.45f64.to_bits()
+    assert r1.read_f64(sc.get(3u32)?)?.to_bits() == 0.5f64.to_bits()
+    assert r1.read_f64(sc.get(4u32)?)?.to_bits() == (-0.025f64).to_bits()
+    assert it.next() is .None
+}
+
+test "fits_checksum_ascii_alphabet_and_corruption_detection" {
+    // Verify encode_checksum_ascii produces strictly [0-9A-Za-z] for every 8-bit lane value 0..255
+    let v: u32 = 0u32
+    while v < 256u32 {
+        let word: u32 = (v << 24u32) | (((v * 3u32) & 0xFFu32) << 16u32)
+            | (((v * 7u32 + 13u32) & 0xFFu32) << 8u32) | ((255u32 - v) & 0xFFu32)
+        let enc: [u8; 16] = encode_checksum_ascii(word)
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let c: u8 = enc[i]
+            let valid: bool = (c >= 48u8 && c <= 57u8)
+                || (c >= 65u8 && c <= 90u8)
+                || (c >= 97u8 && c <= 122u8)
+            assert valid
+            i += 1u64
+        }
+        v += 1u32
+    }
+
+    // Build an image HDU with DATASUM + CHECKSUM, verify valid, then flip 1 bit and verify detection
+    let pixels: [i16; 16] = [
+        -100i16, -50i16, -1i16, 0i16, 1i16, 2i16, 4i16, 8i16,
+        16i16, 32i16, 64i16, 128i16, 256i16, 512i16, 1024i16, 32000i16,
+    ]
+    let h: FitsHeaderBuilder = FitsHeaderBuilder.primary(.I16, [4u64, 4u64])?
+    h.card_string("OBJECT", "M87", .None)?
+    let w: FitsWriter = FitsWriter.new()
+    w.write_image_i16(move h, pixels, true)?
+    let raw: Vec<u8> = w.finish()?
+
+    let fv: FitsView = FitsView.parse(raw.view_of())?
+    let p0: HduView = fv.primary()
+    assert verify_hdu_datasum(p0)? == .Some(true)
+    assert verify_hdu_checksum(p0)
+
+    // Corrupt a single bit in the pixel payload
+    raw[FITS_BLOCK_SIZE + 5u64] = raw[FITS_BLOCK_SIZE + 5u64] ^ 1u8
+    let fv2: FitsView = FitsView.parse(raw.view_of())?
+    let p1: HduView = fv2.primary()
+    assert verify_hdu_datasum(p1)? == .Some(false)
+    assert !verify_hdu_checksum(p1)
+}
+
+test "bintable_naxis1_mismatch_and_heap_oob_rejection" {
+    // NAXIS1 = 10 but TFORM1 = 'K' (8 B) -> InvalidTableHeader
+    let w: FitsWriter = FitsWriter.new()
+    let ph: FitsHeaderBuilder = FitsHeaderBuilder.primary(.U8, [])?
+    w.write_image_u8(move ph, [], false)?
+    let bh: FitsHeaderBuilder = FitsHeaderBuilder.bintable_ext(10u64, 1u64, 0u64, 1u32)?
+    bh.card_bintable_col(1u32, "K", .Some("ID"), .None)?
+    w.write_bintable(move bh, [0u8; 10], false)?
+    let raw: Vec<u8> = w.finish()?
+
+    let fv: FitsView = FitsView.parse(raw.view_of())?
+    let .Some(hdu) = fv.get_hdu(1u64)? else { assert false; return () }
+    let bt: BinTableView = BinTableView.from_hdu(hdu)?
+    let bad_naxis1: bool = {
+        let _ = bt.parse_schema()?
+        false
+    } catch {
+        FitsError.InvalidTableHeader => true,
+        e => fail e,
+    }
+    assert bad_naxis1
+
+    // HeapOutOfBounds on a P descriptor pointing past PCOUNT
+    let w2: FitsWriter = FitsWriter.new()
+    let ph2: FitsHeaderBuilder = FitsHeaderBuilder.primary(.U8, [])?
+    w2.write_image_u8(move ph2, [], false)?
+    let bh2: FitsHeaderBuilder = FitsHeaderBuilder.bintable_ext(8u64, 1u64, 4u64, 1u32)?
+    bh2.card_bintable_col(1u32, "1PJ(4)", .Some("ARR"), .None)?
+    let bad_row: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    bad_row.push_u32_be(5u32) // 5 * 4 = 20 B > 4 B heap!
+    bad_row.push_u32_be(0u32)
+    bad_row.push_u32_be(0u32)
+    w2.write_bintable(move bh2, bad_row.view_of(), false)?
+    let raw2: Vec<u8> = w2.finish()?
+
+    let fv2: FitsView = FitsView.parse(raw2.view_of())?
+    let .Some(hdu2) = fv2.get_hdu(1u64)? else { assert false; return () }
+    let bt2: BinTableView = BinTableView.from_hdu(hdu2)?
+    let sc2: BinTableSchema = bt2.parse_schema()?
+    let r0: BinTableRow = bt2.row(0u64)?
+    let heap_oob: bool = {
+        let _ = r0.read_var_array_bytes(sc2.get(0u32)?)?
+        false
+    } catch {
+        FitsError.HeapOutOfBounds { .. } => true,
+        e => fail e,
+    }
+    assert heap_oob
+}
+
+test "bintable_zero_rows_and_zero_repeat_column" {
+    let w: FitsWriter = FitsWriter.new()
+    let ph: FitsHeaderBuilder = FitsHeaderBuilder.primary(.U8, [])?
+    w.write_image_u8(move ph, [], false)?
+
+    // 2 columns: col1 = '0J' (0 bytes), col2 = 'D' (8 bytes) -> NAXIS1 = 8, NAXIS2 = 0
+    let bh: FitsHeaderBuilder = FitsHeaderBuilder.bintable_ext(8u64, 0u64, 0u64, 2u32)?
+    bh.card_bintable_col(1u32, "0J", .Some("EMPTY_COL"), .None)?
+    bh.card_bintable_col(2u32, "D", .Some("FLUX"), .None)?
+    w.write_bintable(move bh, [], true)?
+
+    let raw: Vec<u8> = w.finish()?
+    let fv: FitsView = FitsView.parse(raw.view_of())?
+    let .Some(hdu) = fv.get_hdu(1u64)? else { assert false; return () }
+    assert verify_hdu_checksum(hdu)
+    let bt: BinTableView = BinTableView.from_hdu(hdu)?
+    let sc: BinTableSchema = bt.parse_schema()?
+    assert sc.get(0u32)?.repeat == 0u64 && sc.get(0u32)?.byte_width == 0u64
+    assert sc.get(1u32)?.byte_offset == 0u64 && sc.get(1u32)?.byte_width == 8u64
+    let rit: BinTableRowIter = bt.rows()
+    assert rit.remaining() == 0u64 && rit.next() is .None
+}
+
+test "writer_validation_errors" {
+    // 1. Finishing empty writer fails
+    let e_empty: bool = {
+        let w: FitsWriter = FitsWriter.new()
+        let _ = w.finish()?
+        false
+    } catch {
+        FitsError.InvalidWriterInput => true,
+        e => fail e,
+    }
+    assert e_empty
+
+    // 2. Writing extension as first HDU fails
+    let e_ext_first: bool = {
+        let w: FitsWriter = FitsWriter.new()
+        let h: FitsHeaderBuilder = FitsHeaderBuilder.image_ext(.U8, [4u64])?
+        w.write_image_u8(move h, [0u8; 4], false)?
+        false
+    } catch {
+        FitsError.InvalidWriterInput => true,
+        e => fail e,
+    }
+    assert e_ext_first
+
+    // 3. Writing Primary as second HDU fails
+    let e_prim_second: bool = {
+        let w: FitsWriter = FitsWriter.new()
+        let h0: FitsHeaderBuilder = FitsHeaderBuilder.primary(.U8, [])?
+        w.write_image_u8(move h0, [], false)?
+        let h1: FitsHeaderBuilder = FitsHeaderBuilder.primary(.U8, [])?
+        w.write_image_u8(move h1, [], false)?
+        false
+    } catch {
+        FitsError.InvalidWriterInput => true,
+        e => fail e,
+    }
+    assert e_prim_second
+
+    // 4. Lowercase keyword and NaN float rejected
+    let e_kw: bool = {
+        let h: FitsHeaderBuilder = FitsHeaderBuilder.primary(.U8, [])?
+        h.card_int("bad_kw", 1i64, .None)?
+        false
+    } catch {
+        FitsError.InvalidWriterInput => true,
+        e => fail e,
+    }
+    assert e_kw
+
+    let e_nan: bool = {
+        let h: FitsHeaderBuilder = FitsHeaderBuilder.primary(.U8, [])?
+        h.card_float("NANVAL", std.f64.NAN, .None)?
+        false
+    } catch {
+        FitsError.InvalidWriterInput => true,
+        e => fail e,
+    }
+    assert e_nan
+}

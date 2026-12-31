@@ -1,0 +1,657 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `FitsView`, `HduIter`,
+/// `CardIter`, `ImageView` (all 6 `BITPIX` types + `decode_f64_into`), `BinTableRowIter`,
+/// `AsciiTableRowIter`, and `DATASUM`/`CHECKSUM`, plus `std.Tape` property round-trip
+/// tests and zero-trap fuzzing on arbitrary/mutated bytes.
+namespace fits_astro
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_fits_walk(buf: [u8]) -> u64 fails { FitsError } {
+    let fv: FitsView = FitsView.parse(buf)?
+    let acc: u64 = 0u64
+    let long_scratch: [u8; 256] = [0u8; 256]
+    let f64_scratch: [f64; 64] = [0.0f64; 64]
+
+    let hit: HduIter = fv.hdus()
+    loop {
+        let .Some(hdu) = hit.next()? else { break }
+        acc = acc + hdu.index + hdu.header.kind.to_raw().to_u64() + hdu.header.data_byte_len
+
+        // Walk every card in the header zero-alloc
+        let cit: CardIter = hdu.header.cards()
+        loop {
+            let .Some(card) = cit.next()? else { break }
+            match card.kind {
+                .Value { keyword, value, .. } => {
+                    acc = acc + keyword.len()
+                    match value {
+                        .Logical(b) => { acc = acc + (if b { 1u64 } else { 0u64 }) }
+                        .Int(iv) => { acc = acc + iv.to_u64() }
+                        .Float(fl) => { acc = acc + fl.to_bits() }
+                        .String(sv) => { acc = acc + sv.decoded_len() }
+                        .Complex { real, imag } => { acc = acc + real.to_bits() + imag.to_bits() }
+                        .Undefined => { acc = acc + 7u64 }
+                    }
+                }
+                .Continue { value, .. } => { acc = acc + value.decoded_len() }
+                .Comment { text } => { acc = acc + text.len() }
+                .History { text } => { acc = acc + text.len() }
+                .Blank => { acc = acc + 1u64 }
+                .End => { acc = acc + 3u64 }
+                .Undefined { raw } => { acc = acc + raw.len() }
+            }
+        }
+
+        // Long string + checksum verification zero-alloc
+        if hdu.header.get_long_string_into("LONGDESC", mut long_scratch)? is .Some(ln) {
+            acc = acc + ln
+        }
+        if verify_hdu_datasum(hdu)? is .Some(ok) {
+            acc = acc + (if ok { 11u64 } else { 0u64 })
+        }
+        if verify_hdu_checksum(hdu) {
+            acc = acc + 13u64
+        }
+
+        match hdu.header.kind {
+            .Primary | .Image => {
+                let img: ImageView = ImageView.from_hdu(hdu)?
+                match img.pixels() {
+                    .U8(it0) => {
+                        let it: ImageU8Iter = it0
+                        loop {
+                            let .Some(v) = it.next() else { break }
+                            acc = acc + v.to_u64()
+                        }
+                    }
+                    .I16(it0) => {
+                        let it: ImageI16Iter = it0
+                        loop {
+                            let .Some(v) = it.next() else { break }
+                            acc = acc + v.to_u64()
+                        }
+                    }
+                    .I32(it0) => {
+                        let it: ImageI32Iter = it0
+                        loop {
+                            let .Some(v) = it.next() else { break }
+                            acc = acc + v.to_u64()
+                        }
+                    }
+                    .I64(it0) => {
+                        let it: ImageI64Iter = it0
+                        loop {
+                            let .Some(v) = it.next() else { break }
+                            acc = acc + v.to_u64()
+                        }
+                    }
+                    .F32(it0) => {
+                        let it: ImageF32Iter = it0
+                        loop {
+                            let .Some(v) = it.next() else { break }
+                            acc = acc + v.to_bits().to_u64()
+                        }
+                    }
+                    .F64(it0) => {
+                        let it: ImageF64Iter = it0
+                        loop {
+                            let .Some(v) = it.next() else { break }
+                            acc = acc + v.to_bits()
+                        }
+                    }
+                }
+                if img.num_pixels() <= 64u64 {
+                    let wrote: u64 = img.decode_f64_into(mut f64_scratch, true)?
+                    let pi: u64 = 0u64
+                    while pi < wrote {
+                        acc = acc + f64_scratch[pi].to_bits()
+                        pi += 1u64
+                    }
+                }
+            }
+            .BinTable => {
+                let bt: BinTableView = BinTableView.from_hdu(hdu)?
+                let sc: BinTableSchema = bt.parse_schema()?
+                let rit: BinTableRowIter = bt.rows()
+                loop {
+                    let .Some(row) = rit.next() else { break }
+                    let ci: u32 = 0u32
+                    while ci < sc.col_count {
+                        let col: BinColSpec = sc.get(ci)?
+                        match col.kind {
+                            .Logical => {
+                                let k: u64 = 0u64
+                                while k < col.repeat {
+                                    acc = acc + row.read_logical_raw(col, k)?.to_u64()
+                                    k += 1u64
+                                }
+                            }
+                            .Bit => {
+                                let k: u64 = 0u64
+                                while k < col.repeat {
+                                    acc = acc + (if row.read_bit(col, k)? { 1u64 } else { 0u64 })
+                                    k += 1u64
+                                }
+                            }
+                            .Byte => {
+                                let k: u64 = 0u64
+                                while k < col.repeat {
+                                    acc = acc + row.read_u8(col, k)?.to_u64()
+                                    k += 1u64
+                                }
+                            }
+                            .I16 => {
+                                let k: u64 = 0u64
+                                while k < col.repeat {
+                                    acc = acc + row.read_i16(col, k)?.to_u64()
+                                    k += 1u64
+                                }
+                            }
+                            .I32 => {
+                                let k: u64 = 0u64
+                                while k < col.repeat {
+                                    acc = acc + row.read_i32(col, k)?.to_u64()
+                                    k += 1u64
+                                }
+                            }
+                            .I64 => {
+                                let k: u64 = 0u64
+                                while k < col.repeat {
+                                    acc = acc + row.read_i64(col, k)?.to_u64()
+                                    k += 1u64
+                                }
+                            }
+                            .Char => {
+                                let cs: [u8] = row.read_chars(col)?
+                                let k: u64 = 0u64
+                                while k < cs.len() {
+                                    acc = acc + cs[k].to_u64()
+                                    k += 1u64
+                                }
+                            }
+                            .F32 => {
+                                let k: u64 = 0u64
+                                while k < col.repeat {
+                                    acc = acc + row.read_f32(col, k)?.to_bits().to_u64()
+                                    k += 1u64
+                                }
+                            }
+                            .F64 => {
+                                let k: u64 = 0u64
+                                while k < col.repeat {
+                                    acc = acc + row.read_f64(col, k)?.to_bits()
+                                    k += 1u64
+                                }
+                            }
+                            .ComplexF32 => {
+                                let k: u64 = 0u64
+                                while k < col.repeat {
+                                    let (re, im): (f32, f32) = row.read_complex_f32(col, k)?
+                                    acc = acc + re.to_bits().to_u64() + im.to_bits().to_u64()
+                                    k += 1u64
+                                }
+                            }
+                            .ComplexF64 => {
+                                let k: u64 = 0u64
+                                while k < col.repeat {
+                                    let (re, im): (f64, f64) = row.read_complex_f64(col, k)?
+                                    acc = acc + re.to_bits() + im.to_bits()
+                                    k += 1u64
+                                }
+                            }
+                            .VarArray32 { .. } | .VarArray64 { .. } => {
+                                let (desc, hbytes): (VarArrayDesc, [u8]) = row.read_var_array_bytes(col)?
+                                acc = acc + desc.count + hbytes.len()
+                            }
+                        }
+                        ci += 1u32
+                    }
+                }
+            }
+            .AsciiTable => {
+                let at: AsciiTableView = AsciiTableView.from_hdu(hdu)?
+                let sc: AsciiTableSchema = at.parse_schema()?
+                let rit: AsciiTableRowIter = at.rows()
+                loop {
+                    let .Some(row) = rit.next() else { break }
+                    let ci: u32 = 0u32
+                    while ci < sc.col_count {
+                        let col: AsciiColSpec = sc.get(ci)?
+                        match col.kind {
+                            .Char => { acc = acc + row.field_trimmed(col)?.len() }
+                            .Int => { acc = acc + row.read_i64(col)?.to_u64() }
+                            .FixedFloat { .. } | .ExpE { .. } | .ExpD { .. } => {
+                                acc = acc + row.read_f64(col)?.to_bits()
+                            }
+                        }
+                        ci += 1u32
+                    }
+                }
+            }
+        }
+    }
+    acc
+}
+
+test "budget_zero_alloc_full_multi_hdu_walk" {
+    let w: FitsWriter = FitsWriter.new()
+
+    // 1. Primary f32 image with WCS, CONTINUE long string, and checksums
+    let p0: [f32; 16] = [
+        -10.5f32, -2.25f32, 0.0f32, 1.5f32, 2.5f32, 3.75f32, 4.0f32, 5.125f32,
+        6.5f32, 7.25f32, 8.0f32, 9.5f32, 10.25f32, 11.5f32, 12.75f32, 100.0f32,
+    ]
+    let h0: FitsHeaderBuilder = FitsHeaderBuilder.primary(.F32, [4u64, 4u64])?
+    h0.card_logical("EXTEND", true, .None)?
+    h0.card_float("CRPIX1", 2.5f64, .None)?
+    h0.card_float("CRVAL1", 150.25f64, .None)?
+    h0.card_complex("ZCAL", 1.25f64, -0.5f64, .None)?
+    h0.card_string(
+        "LONGDESC",
+        "Zero-allocation FITS 4.0 CONTINUE string spanning across multiple 80-byte cards with 'escaped' quotes",
+        .Some("long desc"),
+    )?
+    h0.card_comment("synthetic multi-HDU budget fixture")
+    h0.card_history("generated by fits_astro")
+    w.write_image_f32(move h0, p0, true)?
+
+    // 2. Image Extension i16 with BSCALE/BZERO
+    let p1: [i16; 8] = [-32768i16, -100i16, 0i16, 100i16, 500i16, 1000i16, 20000i16, 32767i16]
+    let h1: FitsHeaderBuilder = FitsHeaderBuilder.image_ext(.I16, [4u64, 2u64])?
+    h1.card_float("BSCALE", 1.0f64, .None)?
+    h1.card_float("BZERO", 32768.0f64, .None)?
+    w.write_image_i16(move h1, p1, true)?
+
+    // 3. BinTable Extension with heap P-descriptor
+    let bt_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    // Row 0: K(8) + 8A(8) + D(8) + E(4) + I(2) + L(1) + 1PJ(8) = 39 B
+    bt_buf.push_u64_be(1001i64.to_u64())
+    bt_buf.push_bytes("STAR0001")
+    bt_buf.push_u64_be(12.5f64.to_bits())
+    bt_buf.push_u32_be(14.25f32.to_bits())
+    bt_buf.push_u16_be(7i16.to_u16())
+    bt_buf.push_byte(84u8)
+    bt_buf.push_u32_be(2u32); bt_buf.push_u32_be(0u32)
+    // Heap: 2 x i32 BE (8 B)
+    bt_buf.push_u32_be(42i32.to_u32())
+    bt_buf.push_u32_be((-99i32).to_u32())
+
+    let h2: FitsHeaderBuilder = FitsHeaderBuilder.bintable_ext(39u64, 1u64, 8u64, 7u32)?
+    h2.card_bintable_col(1u32, "K", .Some("ID"), .None)?
+    h2.card_bintable_col(2u32, "8A", .Some("NAME"), .None)?
+    h2.card_bintable_col(3u32, "D", .Some("RA"), .None)?
+    h2.card_bintable_col(4u32, "E", .Some("MAG"), .None)?
+    h2.card_bintable_col(5u32, "I", .Some("FLAGS"), .None)?
+    h2.card_bintable_col(6u32, "L", .Some("VALID"), .None)?
+    h2.card_bintable_col(7u32, "1PJ(2)", .Some("SAMPLES"), .None)?
+    w.write_bintable(move h2, bt_buf.view_of(), true)?
+
+    // 4. ASCII Table Extension
+    let arow: str = "NGC1068    42  12.50 +1.500D-02"
+    let h3: FitsHeaderBuilder = FitsHeaderBuilder.asciitable_ext(arow.len(), 1u64, 4u32)?
+    h3.card_asciitable_col(1u32, 1u64, "A8", .Some("NAME"), .None)?
+    h3.card_asciitable_col(2u32, 10u64, "I4", .Some("N"), .None)?
+    h3.card_asciitable_col(3u32, 15u64, "F6.2", .Some("VAL"), .None)?
+    h3.card_asciitable_col(4u32, 22u64, "D10.3", .Some("Z"), .None)?
+    w.write_asciitable(move h3, arow, true)?
+
+    let file_bytes: Vec<u8> = w.finish()?
+    let total_acc: u64 = zero_alloc_full_fits_walk(file_bytes.view_of())?
+    assert total_acc != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_checksum_proof(buf: [u8]) -> bool fails { FitsError } {
+    let fv: FitsView = FitsView.parse(buf)?
+    let p: HduView = fv.primary()
+    let ds: u32 = fits_checksum_u32(p.data_padded)
+    let enc: [u8; 16] = encode_checksum_ascii(ds)
+    verify_hdu_checksum(p) && verify_hdu_datasum(p)? == .Some(true) && enc[0u64] >= 48u8
+}
+
+test "budget_zero_alloc_checksum_and_datasum" {
+    let h: FitsHeaderBuilder = FitsHeaderBuilder.primary(.I32, [8u64])?
+    h.card_string("OBJECT", "CRAB_NEBULA", .None)?
+    let w: FitsWriter = FitsWriter.new()
+    w.write_image_i32(move h, [-100i32, -50i32, -1i32, 0i32, 1i32, 50i32, 100i32, 999999i32], true)?
+    let raw: Vec<u8> = w.finish()?
+    assert zero_alloc_checksum_proof(raw.view_of())?
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_all_bitpix_and_decode(buf: [u8]) -> u64 fails { FitsError } {
+    let fv: FitsView = FitsView.parse(buf)?
+    let hit: HduIter = fv.hdus()
+    let scratch: [f64; 16] = [0.0f64; 16]
+    let acc: u64 = 0u64
+    loop {
+        let .Some(hdu) = hit.next()? else { break }
+        let img: ImageView = ImageView.from_hdu(hdu)?
+        let n: u64 = img.decode_f64_into(mut scratch, true)?
+        let i: u64 = 0u64
+        while i < n {
+            acc = acc + scratch[i].to_bits()
+            i += 1u64
+        }
+    }
+    acc
+}
+
+test "budget_zero_alloc_all_six_bitpix_decode_f64_into" {
+    let w: FitsWriter = FitsWriter.new()
+    let h0: FitsHeaderBuilder = FitsHeaderBuilder.primary(.U8, [4u64])?
+    h0.card_logical("EXTEND", true, .None)?
+    w.write_image_u8(move h0, [1u8, 2u8, 3u8, 4u8], false)?
+
+    let h1: FitsHeaderBuilder = FitsHeaderBuilder.image_ext(.I16, [4u64])?
+    h1.card_float("BZERO", 32768.0f64, .None)?
+    w.write_image_i16(move h1, [-32768i16, -1i16, 0i16, 32767i16], false)?
+
+    let h2: FitsHeaderBuilder = FitsHeaderBuilder.image_ext(.I32, [4u64])?
+    w.write_image_i32(move h2, [-100i32, 0i32, 100i32, 1000i32], false)?
+
+    let h3: FitsHeaderBuilder = FitsHeaderBuilder.image_ext(.I64, [4u64])?
+    w.write_image_i64(move h3, [-500i64, 0i64, 500i64, 5000i64], false)?
+
+    let h4: FitsHeaderBuilder = FitsHeaderBuilder.image_ext(.F32, [4u64])?
+    w.write_image_f32(move h4, [-1.5f32, 0.0f32, 2.5f32, 10.25f32], false)?
+
+    let h5: FitsHeaderBuilder = FitsHeaderBuilder.image_ext(.F64, [4u64])?
+    w.write_image_f64(move h5, [-100.5f64, 0.0f64, 42.125f64, 999.75f64], false)?
+
+    let raw: Vec<u8> = w.finish()?
+    assert zero_alloc_all_bitpix_and_decode(raw.view_of())? != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Property & Fuzz Tests with (seed: u64, mut t: std.Tape)
+// ---------------------------------------------------------------------------
+
+priv fn tape_u32(mut t: std.Tape) -> u32 {
+    let lo: u32 = t.pick(65536u64).to_u32()
+    let hi: u32 = t.pick(65536u64).to_u32()
+    (hi << 16u32) | lo
+}
+
+priv fn tape_u64(mut t: std.Tape) -> u64 {
+    let lo: u64 = tape_u32(mut t).to_u64()
+    let hi: u64 = tape_u32(mut t).to_u64()
+    (hi << 32u64) | lo
+}
+
+test "property_roundtrip_images_and_tables" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..8u64 {
+        let bp_sel: u64 = t.pick(6u64)
+        let w_dim: u64 = 1u64 + t.pick(8u64)
+        let h_dim: u64 = 1u64 + t.pick(6u64)
+        let count: u64 = w_dim * h_dim
+        let with_cs: bool = t.pick(2u64) == 1u64
+
+        let fw: FitsWriter = FitsWriter.new()
+        if bp_sel == 0u64 {
+            let px: Vec<u8> = Vec.with_capacity<u8>(count)
+            let i: u64 = 0u64
+            while i < count { px.push(t.pick(256u64).to_u8()); i += 1u64 }
+            let hdr: FitsHeaderBuilder = FitsHeaderBuilder.primary(.U8, [w_dim, h_dim])?
+            hdr.card_logical("EXTEND", true, .None)?
+            fw.write_image_u8(move hdr, px.view_of(), with_cs)?
+            let raw: Vec<u8> = fw.finish()?
+            let fv: FitsView = FitsView.parse(raw.view_of())?
+            let img: ImageView = ImageView.from_hdu(fv.primary())?
+            assert img.num_pixels() == count
+            let it: ImageU8Iter = img.pixels_u8()?
+            let j: u64 = 0u64
+            while j < count { assert it.next() == .Some(px[j]); j += 1u64 }
+            if with_cs {
+                assert verify_hdu_datasum(fv.primary())? == .Some(true)
+                assert verify_hdu_checksum(fv.primary())
+            }
+            assert zero_alloc_full_fits_walk(raw.view_of())? > 0u64
+        } else if bp_sel == 1u64 {
+            let px: Vec<i16> = Vec.with_capacity<i16>(count)
+            let i: u64 = 0u64
+            while i < count { px.push(t.pick(65536u64).to_u16().to_i16()); i += 1u64 }
+            let hdr: FitsHeaderBuilder = FitsHeaderBuilder.primary(.I16, [w_dim, h_dim])?
+            fw.write_image_i16(move hdr, px.view_of(), with_cs)?
+            let raw: Vec<u8> = fw.finish()?
+            let fv: FitsView = FitsView.parse(raw.view_of())?
+            let it: ImageI16Iter = ImageView.from_hdu(fv.primary())?.pixels_i16()?
+            let j: u64 = 0u64
+            while j < count { assert it.next() == .Some(px[j]); j += 1u64 }
+            if with_cs { assert verify_hdu_checksum(fv.primary()) }
+            assert zero_alloc_full_fits_walk(raw.view_of())? > 0u64
+        } else if bp_sel == 2u64 {
+            let px: Vec<i32> = Vec.with_capacity<i32>(count)
+            let i: u64 = 0u64
+            while i < count { px.push(tape_u32(mut t).to_i32()); i += 1u64 }
+            let hdr: FitsHeaderBuilder = FitsHeaderBuilder.primary(.I32, [w_dim, h_dim])?
+            fw.write_image_i32(move hdr, px.view_of(), with_cs)?
+            let raw: Vec<u8> = fw.finish()?
+            let fv: FitsView = FitsView.parse(raw.view_of())?
+            let it: ImageI32Iter = ImageView.from_hdu(fv.primary())?.pixels_i32()?
+            let j: u64 = 0u64
+            while j < count { assert it.next() == .Some(px[j]); j += 1u64 }
+            if with_cs { assert verify_hdu_checksum(fv.primary()) }
+            assert zero_alloc_full_fits_walk(raw.view_of())? > 0u64
+        } else if bp_sel == 3u64 {
+            let px: Vec<i64> = Vec.with_capacity<i64>(count)
+            let i: u64 = 0u64
+            while i < count { px.push(tape_u64(mut t).to_i64()); i += 1u64 }
+            let hdr: FitsHeaderBuilder = FitsHeaderBuilder.primary(.I64, [w_dim, h_dim])?
+            fw.write_image_i64(move hdr, px.view_of(), with_cs)?
+            let raw: Vec<u8> = fw.finish()?
+            let fv: FitsView = FitsView.parse(raw.view_of())?
+            let it: ImageI64Iter = ImageView.from_hdu(fv.primary())?.pixels_i64()?
+            let j: u64 = 0u64
+            while j < count { assert it.next() == .Some(px[j]); j += 1u64 }
+            if with_cs { assert verify_hdu_checksum(fv.primary()) }
+            assert zero_alloc_full_fits_walk(raw.view_of())? > 0u64
+        } else if bp_sel == 4u64 {
+            let px: Vec<f32> = Vec.with_capacity<f32>(count)
+            let i: u64 = 0u64
+            while i < count { px.push(std.f32.from_bits(tape_u32(mut t))); i += 1u64 }
+            let hdr: FitsHeaderBuilder = FitsHeaderBuilder.primary(.F32, [w_dim, h_dim])?
+            fw.write_image_f32(move hdr, px.view_of(), with_cs)?
+            let raw: Vec<u8> = fw.finish()?
+            let fv: FitsView = FitsView.parse(raw.view_of())?
+            let it: ImageF32Iter = ImageView.from_hdu(fv.primary())?.pixels_f32()?
+            let j: u64 = 0u64
+            while j < count {
+                let .Some(v) = it.next() else { assert false; return () }
+                assert v.to_bits() == px[j].to_bits()
+                j += 1u64
+            }
+            if with_cs { assert verify_hdu_checksum(fv.primary()) }
+            assert zero_alloc_full_fits_walk(raw.view_of())? > 0u64
+        } else {
+            let px: Vec<f64> = Vec.with_capacity<f64>(count)
+            let i: u64 = 0u64
+            while i < count { px.push(std.f64.from_bits(tape_u64(mut t))); i += 1u64 }
+            let hdr: FitsHeaderBuilder = FitsHeaderBuilder.primary(.F64, [w_dim, h_dim])?
+            fw.write_image_f64(move hdr, px.view_of(), with_cs)?
+            let raw: Vec<u8> = fw.finish()?
+            let fv: FitsView = FitsView.parse(raw.view_of())?
+            let it: ImageF64Iter = ImageView.from_hdu(fv.primary())?.pixels_f64()?
+            let j: u64 = 0u64
+            while j < count {
+                let .Some(v) = it.next() else { assert false; return () }
+                assert v.to_bits() == px[j].to_bits()
+                j += 1u64
+            }
+            if with_cs { assert verify_hdu_checksum(fv.primary()) }
+            assert zero_alloc_full_fits_walk(raw.view_of())? > 0u64
+        }
+    }
+}
+
+priv fn fuzz_try_card(card: [u8]) -> u64 {
+    let c: CardView = parse_card(card, 0u64) catch {
+        FitsError.Truncated { .. }
+        | FitsError.InvalidCardSyntax { .. }
+        | FitsError.InvalidStringQuote { .. }
+        | FitsError.InvalidNumber { .. }
+        | FitsError.InvalidComplex { .. } => return 0u64,
+        FitsError.IntegerOverflow
+        | FitsError.MissingSimple
+        | FitsError.InvalidSimpleValue
+        | FitsError.MissingXtension
+        | FitsError.UnsupportedXtension
+        | FitsError.MissingEndCard
+        | FitsError.MissingRequiredKeyword { .. }
+        | FitsError.InvalidBitpix { .. }
+        | FitsError.InvalidNaxis { .. }
+        | FitsError.InvalidTableHeader
+        | FitsError.InvalidTForm { .. }
+        | FitsError.InvalidTbcol { .. }
+        | FitsError.DataOutOfBounds { .. }
+        | FitsError.HeapOutOfBounds { .. }
+        | FitsError.BitpixMismatch
+        | FitsError.OutputBufferTooSmall { .. }
+        | FitsError.IndexOutOfBounds { .. }
+        | FitsError.TooManyInlineCols { .. }
+        | FitsError.InvalidWriterInput => return 0u64,
+    }
+    c.raw.len()
+}
+
+priv fn fuzz_try_tforms(buf: [u8]) -> u64 {
+    let b: u64 = {
+        let (_, r, bw): (BinColKind, u64, u64) = parse_bin_tform(buf, 1u32)?
+        r ^ bw
+    } catch {
+        FitsError.InvalidTForm { .. } | FitsError.IntegerOverflow => 0u64,
+        FitsError.Truncated { .. }
+        | FitsError.MissingSimple
+        | FitsError.InvalidSimpleValue
+        | FitsError.MissingXtension
+        | FitsError.UnsupportedXtension
+        | FitsError.MissingEndCard
+        | FitsError.MissingRequiredKeyword { .. }
+        | FitsError.InvalidBitpix { .. }
+        | FitsError.InvalidNaxis { .. }
+        | FitsError.InvalidCardSyntax { .. }
+        | FitsError.InvalidStringQuote { .. }
+        | FitsError.InvalidNumber { .. }
+        | FitsError.InvalidComplex { .. }
+        | FitsError.InvalidTableHeader
+        | FitsError.InvalidTbcol { .. }
+        | FitsError.DataOutOfBounds { .. }
+        | FitsError.HeapOutOfBounds { .. }
+        | FitsError.BitpixMismatch
+        | FitsError.OutputBufferTooSmall { .. }
+        | FitsError.IndexOutOfBounds { .. }
+        | FitsError.TooManyInlineCols { .. }
+        | FitsError.InvalidWriterInput => 0u64,
+    }
+    let a: u64 = {
+        let (_, w): (AsciiColKind, u64) = parse_ascii_tform(buf, 1u32)?
+        w
+    } catch {
+        FitsError.InvalidTForm { .. } | FitsError.IntegerOverflow => 0u64,
+        FitsError.Truncated { .. }
+        | FitsError.MissingSimple
+        | FitsError.InvalidSimpleValue
+        | FitsError.MissingXtension
+        | FitsError.UnsupportedXtension
+        | FitsError.MissingEndCard
+        | FitsError.MissingRequiredKeyword { .. }
+        | FitsError.InvalidBitpix { .. }
+        | FitsError.InvalidNaxis { .. }
+        | FitsError.InvalidCardSyntax { .. }
+        | FitsError.InvalidStringQuote { .. }
+        | FitsError.InvalidNumber { .. }
+        | FitsError.InvalidComplex { .. }
+        | FitsError.InvalidTableHeader
+        | FitsError.InvalidTbcol { .. }
+        | FitsError.DataOutOfBounds { .. }
+        | FitsError.HeapOutOfBounds { .. }
+        | FitsError.BitpixMismatch
+        | FitsError.OutputBufferTooSmall { .. }
+        | FitsError.IndexOutOfBounds { .. }
+        | FitsError.TooManyInlineCols { .. }
+        | FitsError.InvalidWriterInput => 0u64,
+    }
+    b ^ a
+}
+
+priv fn fuzz_try_walk(buf: [u8]) -> u64 {
+    zero_alloc_full_fits_walk(buf) catch {
+        FitsError.Truncated { .. }
+        | FitsError.IntegerOverflow
+        | FitsError.MissingSimple
+        | FitsError.InvalidSimpleValue
+        | FitsError.MissingXtension
+        | FitsError.UnsupportedXtension
+        | FitsError.MissingEndCard
+        | FitsError.MissingRequiredKeyword { .. }
+        | FitsError.InvalidBitpix { .. }
+        | FitsError.InvalidNaxis { .. }
+        | FitsError.InvalidCardSyntax { .. }
+        | FitsError.InvalidStringQuote { .. }
+        | FitsError.InvalidNumber { .. }
+        | FitsError.InvalidComplex { .. }
+        | FitsError.InvalidTableHeader
+        | FitsError.InvalidTForm { .. }
+        | FitsError.InvalidTbcol { .. }
+        | FitsError.DataOutOfBounds { .. }
+        | FitsError.HeapOutOfBounds { .. }
+        | FitsError.BitpixMismatch
+        | FitsError.OutputBufferTooSmall { .. }
+        | FitsError.IndexOutOfBounds { .. }
+        | FitsError.TooManyInlineCols { .. }
+        | FitsError.InvalidWriterInput => 0u64,
+    }
+}
+
+test "fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Fuzz parse_card, TFORM parsers, and full FitsView walk across mutated & random inputs
+    for _ in 0u64..16u64 {
+        let card: [u8; 80] = [0x20u8; 80]
+        let mode: u64 = t.pick(4u64)
+        let fill_len: u64 = t.pick(81u64)
+        let i: u64 = 0u64
+        while i < fill_len {
+            card[i] = t.pick(256u64).to_u8()
+            i += 1u64
+        }
+        if mode == 1u64 {
+            card[0u64] = 75u8; card[1u64] = 87u8; card[8u64] = 61u8; card[9u64] = 32u8
+        } else if mode == 2u64 {
+            card[0u64] = 75u8; card[8u64] = 61u8; card[9u64] = 32u8; card[10u64] = 39u8
+        } else if mode == 3u64 {
+            card[0u64] = 75u8; card[8u64] = 61u8; card[9u64] = 32u8; card[10u64] = 40u8
+        }
+        let _ = fuzz_try_card(card)
+
+        let tlen: u64 = t.pick(17u64)
+        let tbuf: [u8; 16] = [0u8; 16]
+        let j: u64 = 0u64
+        while j < tlen {
+            tbuf[j] = t.pick(256u64).to_u8()
+            j += 1u64
+        }
+        let _ = fuzz_try_tforms(tbuf[0u64..tlen])
+
+        let w: FitsWriter = FitsWriter.new()
+        let ph: FitsHeaderBuilder = FitsHeaderBuilder.primary(.U8, [4u64])?
+        w.write_image_u8(move ph, [1u8, 2u8, 3u8, 4u8], false)?
+        let mut_buf: Vec<u8> = w.finish()?
+
+        let num_muts: u64 = 1u64 + t.pick(12u64)
+        let m: u64 = 0u64
+        while m < num_muts {
+            let pos: u64 = t.pick(mut_buf.len())
+            mut_buf[pos] = t.pick(256u64).to_u8()
+            m += 1u64
+        }
+        let cut: u64 = t.pick(mut_buf.len() + 1u64)
+        let _ = fuzz_try_walk(mut_buf.view_of()[0u64..cut])
+    }
+}

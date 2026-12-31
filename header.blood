@@ -1,0 +1,1359 @@
+/// Zero-allocation NASA FITS 4.0 header & HDU container parser (`FitsView`, `HduIter`,
+/// `HduView`, `HeaderView`, `CardIter`, `CardView`, `CardValue`, `FitsStringView`).
+///
+/// Implements NASA FITS Standard 4.0 §§4.1–4.4 and 6–7:
+/// - Fixed 2,880-byte logical blocks and 80-byte ASCII keyword records ("cards")
+/// - Typed values: `Logical` (`T`/`F`), `Int(i64)`, `Float(f64)` (including Fortran `D`/`d`
+///   exponents), `String` (`''` quote unescaping + FITS trailing-space trimming), `Complex(f64, f64)`,
+///   and `Undefined`
+/// - `COMMENT`, `HISTORY`, blank cards, OGIP/FITS 4.0 `CONTINUE` long strings, and `END` padding
+/// - Typed HDU detection: `Primary` (`SIMPLE = T`), `Image` (`XTENSION='IMAGE   '` / `'IUEIMAGE'`),
+///   `BinTable` (`XTENSION='BINTABLE'`), and `AsciiTable` (`XTENSION='TABLE   '`)
+/// - Structural keyword extraction (`BITPIX`, `NAXIS`, `NAXIS1..n`, `PCOUNT`, `GCOUNT`,
+///   `BSCALE`, `BZERO`, `TFIELDS`, `THEAP`, `EXTEND`, `TFORMn`, `TTYPEn`, `TUNITn`, `TBCOLn`,
+///   `CHECKSUM`, `DATASUM`) with zero heap allocations.
+namespace fits_astro
+
+// ---------------------------------------------------------------------------
+// Bitpix & HDU Kind
+// ---------------------------------------------------------------------------
+
+/// Pixel / element representation declared by the mandatory FITS `BITPIX` keyword.
+@derive(Copy, Eq, Show)
+pub enum Bitpix {
+    /// 8-bit unsigned integer (`BITPIX = 8`).
+    U8
+    /// 16-bit big-endian two's-complement signed integer (`BITPIX = 16`).
+    I16
+    /// 32-bit big-endian two's-complement signed integer (`BITPIX = 32`).
+    I32
+    /// 64-bit big-endian two's-complement signed integer (`BITPIX = 64`).
+    I64
+    /// 32-bit big-endian IEEE 754 single-precision float (`BITPIX = -32`).
+    F32
+    /// 64-bit big-endian IEEE 754 double-precision float (`BITPIX = -64`).
+    F64
+}
+
+@inline(always)
+pub fn Bitpix.from_i64(v: i64) -> Bitpix fails { FitsError } {
+    match v {
+        8i64 => .U8,
+        16i64 => .I16,
+        32i64 => .I32,
+        64i64 => .I64,
+        -32i64 => .F32,
+        -64i64 => .F64,
+        _ => fail .InvalidBitpix { value: v },
+    }
+}
+
+@inline(always)
+pub fn Bitpix.raw(bp: Bitpix) -> i64 {
+    match bp {
+        .U8 => 8i64,
+        .I16 => 16i64,
+        .I32 => 32i64,
+        .I64 => 64i64,
+        .F32 => -32i64,
+        .F64 => -64i64,
+    }
+}
+
+@inline(always)
+pub fn Bitpix.byte_size(bp: Bitpix) -> u64 {
+    match bp {
+        .U8 => 1u64,
+        .I16 => 2u64,
+        .I32 => 4u64,
+        .I64 => 8u64,
+        .F32 => 4u64,
+        .F64 => 8u64,
+    }
+}
+
+@inline(always)
+pub fn Bitpix.is_float(bp: Bitpix) -> bool {
+    match bp {
+        .F32 | .F64 => true,
+        .U8 | .I16 | .I32 | .I64 => false,
+    }
+}
+
+/// Kind of FITS Header and Data Unit (HDU).
+@derive(Copy, Eq, Show)
+pub enum HduKind {
+    /// Primary HDU (`SIMPLE = T`), holding an N-dimensional image array (or 0-axis metadata-only HDU).
+    Primary
+    /// Image Extension (`XTENSION = 'IMAGE   '` or `'IUEIMAGE'`).
+    Image
+    /// Binary Table Extension (`XTENSION = 'BINTABLE'`).
+    BinTable
+    /// ASCII Table Extension (`XTENSION = 'TABLE   '`).
+    AsciiTable
+}
+
+@inline(always)
+pub fn HduKind.to_raw(k: HduKind) -> u8 {
+    match k {
+        .Primary => 0u8,
+        .Image => 1u8,
+        .BinTable => 2u8,
+        .AsciiTable => 3u8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc FITS String View (`''` unescape + trailing-space trim)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a quoted FITS string inside an 80-byte card.
+///
+/// Follows NASA FITS 4.0 §4.2.1.1:
+/// - `''` (empty) has `inner.len() == 0`
+/// - `'   '` (one or more blanks) trims to a single space `" "` (`inner.len() == 1`)
+/// - `'TEXT   '` strips trailing `0x20` spaces while preserving leading spaces
+/// - Doubled single quotes `''` inside the string represent a literal `'`
+@derive(Copy)
+pub struct FitsStringView {
+    /// Slice inside the card after removing outer quotes and trailing FITS blanks.
+    pub inner: [u8]
+    /// True if `inner` contains at least one doubled `''` escape sequence.
+    pub has_escaped_quotes: bool
+}
+
+/// Exact byte length of this string after unescaping `''` -> `'`.
+@inline(always)
+pub fn FitsStringView.decoded_len(s: FitsStringView) -> u64 {
+    if !s.has_escaped_quotes {
+        return s.inner.len()
+    }
+    let n: u64 = s.inner.len()
+    let i: u64 = 0u64
+    let out: u64 = 0u64
+    while i < n {
+        if s.inner[i] == 39u8 && i + 1u64 < n && s.inner[i + 1u64] == 39u8 {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+        out += 1u64
+    }
+    out
+}
+
+/// True if the decoded string ends with `'&'`, marking OGIP/FITS 4.0 `CONTINUE` continuation.
+@inline(always)
+pub fn FitsStringView.is_continued(s: FitsStringView) -> bool {
+    let n: u64 = s.inner.len()
+    n > 0u64 && s.inner[n - 1u64] == 38u8
+}
+
+/// Write unescaped bytes into caller buffer `dst` starting at `at` with 0 heap allocations.
+/// Returns the number of decoded bytes written.
+pub fn FitsStringView.write_decoded_at(
+    s: FitsStringView,
+    mut dst: [u8],
+    at: u64,
+) -> u64 fails { FitsError } {
+    let need: u64 = s.decoded_len()
+    if at > dst.len() || dst.len() - at < need {
+        fail .OutputBufferTooSmall { needed: at + need, available: dst.len() }
+    }
+    let n: u64 = s.inner.len()
+    let i: u64 = 0u64
+    let out: u64 = 0u64
+    while i < n {
+        let b: u8 = s.inner[i]
+        dst[at + out] = b
+        out += 1u64
+        if b == 39u8 && i + 1u64 < n && s.inner[i + 1u64] == 39u8 {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Write unescaped bytes into caller buffer `dst` with 0 heap allocations. Returns bytes written.
+@inline(always)
+pub fn FitsStringView.write_decoded_into(s: FitsStringView, mut dst: [u8]) -> u64 fails { FitsError } {
+    s.write_decoded_at(mut dst, 0u64)?
+}
+
+/// Zero-allocation equality against an unescaped byte slice `other`.
+pub fn FitsStringView.eq_bytes(s: FitsStringView, other: [u8]) -> bool {
+    if !s.has_escaped_quotes {
+        return slice_eq(s.inner, other)
+    }
+    let n: u64 = s.inner.len()
+    let m: u64 = other.len()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < n {
+        if j >= m {
+            return false
+        }
+        let b: u8 = s.inner[i]
+        if b != other[j] {
+            return false
+        }
+        if b == 39u8 && i + 1u64 < n && s.inner[i + 1u64] == 39u8 {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+        j += 1u64
+    }
+    j == m
+}
+
+/// Zero-allocation ASCII case-insensitive equality against an unescaped byte slice `other`.
+pub fn FitsStringView.eq_ascii_ci(s: FitsStringView, other: [u8]) -> bool {
+    if !s.has_escaped_quotes {
+        return slice_eq_ascii_ci(s.inner, other)
+    }
+    let n: u64 = s.inner.len()
+    let m: u64 = other.len()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < n {
+        if j >= m {
+            return false
+        }
+        let b: u8 = s.inner[i]
+        if ascii_upper(b) != ascii_upper(other[j]) {
+            return false
+        }
+        if b == 39u8 && i + 1u64 < n && s.inner[i + 1u64] == 39u8 {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+        j += 1u64
+    }
+    j == m
+}
+
+/// Allocate an owned `str` with `''` sequences unescaped to `'`.
+pub fn FitsStringView.to_str(s: FitsStringView) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.decoded_len())
+    let n: u64 = s.inner.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.inner[i]
+        if b >= 0x20u8 && b <= 0x7Eu8 {
+            out.push_byte(b)
+        } else {
+            // Non-ASCII / control bytes replaced with '?' to keep valid UTF-8.
+            out.push_byte(63u8)
+        }
+        if b == 39u8 && i + 1u64 < n && s.inner[i + 1u64] == 39u8 {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Card Values & Card Parsing
+// ---------------------------------------------------------------------------
+
+/// Typed value carried by a FITS value keyword card (`KEYWORD = value / comment`).
+@derive(Copy)
+pub enum CardValue {
+    /// Logical value (`T` -> `true`, `F` -> `false`).
+    Logical(bool)
+    /// 64-bit signed decimal integer.
+    Int(i64)
+    /// 64-bit IEEE floating-point number (supports `E`/`e` and Fortran `D`/`d` exponents).
+    Float(f64)
+    /// Single-quoted ASCII string view (zero-alloc).
+    String(FitsStringView)
+    /// Complex floating-point pair `(real, imag)`.
+    Complex { pub real: f64, pub imag: f64 }
+    /// Empty / blank value field (FITS 4.0 §4.1.2.3).
+    Undefined
+}
+
+/// Parsed classification of a single 80-byte FITS header card.
+@derive(Copy)
+pub enum CardKind {
+    /// Keyword/value record (`KEYWORD = value [/ comment]`).
+    Value { pub keyword: [u8], pub value: CardValue, pub comment: Option<[u8]> }
+    /// OGIP / FITS 4.0 `CONTINUE` long-string continuation card.
+    Continue { pub value: FitsStringView, pub comment: Option<[u8]> }
+    /// `COMMENT` card or blank-keyword commentary text (trailing spaces trimmed).
+    Comment { pub text: [u8] }
+    /// `HISTORY` processing log card (trailing spaces trimmed).
+    History { pub text: [u8] }
+    /// Completely blank 80-space card.
+    Blank
+    /// Mandatory `END` terminator card.
+    End
+    /// Non-standard card without `"= "` indicator (e.g. `HIERARCH` or custom convention).
+    Undefined { pub raw: [u8] }
+}
+
+/// Zero-copy view of one 80-byte FITS header card.
+@derive(Copy)
+pub struct CardView {
+    /// Exact 80-byte card slice in the underlying buffer.
+    pub raw: [u8]
+    /// Byte offset of this card relative to the start of the buffer/header.
+    pub offset: u64
+    /// Parsed card kind and typed payload.
+    pub kind: CardKind
+}
+
+/// Parse a quoted FITS string starting at `field[start] == '\''`, returning
+/// `(FitsStringView, optional_comment)`.
+priv fn parse_quoted_string_and_comment(
+    field: [u8],
+    start: u64,
+    card_offset: u64,
+) -> (FitsStringView, Option<[u8]>) from { field } fails { FitsError } {
+    let n: u64 = field.len()
+    let i: u64 = start + 1u64
+    let has_escaped: bool = false
+    let close_idx: u64 = n
+    while i < n {
+        if field[i] == 39u8 {
+            if i + 1u64 < n && field[i + 1u64] == 39u8 {
+                has_escaped = true
+                i += 2u64
+            } else {
+                close_idx = i
+                break
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    if close_idx >= n {
+        fail .InvalidStringQuote { offset: card_offset }
+    }
+    let raw_inside: [u8] = field[start + 1u64..close_idx]
+    let inner: [u8] = if raw_inside.len() == 0u64 {
+        raw_inside
+    } else {
+        let trimmed: [u8] = trim_fits_spaces_end(raw_inside)
+        if trimmed.len() == 0u64 {
+            // FITS 4.0 §4.2.1.1: a string of one or more spaces represents a single space.
+            raw_inside[0u64..1u64]
+        } else {
+            trimmed
+        }
+    }
+    // Scan past closing quote for optional '/' comment delimiter.
+    let tail: u64 = close_idx + 1u64
+    while tail < n && field[tail] == 0x20u8 {
+        tail += 1u64
+    }
+    let comment: Option<[u8]> = if tail >= n {
+        .None
+    } else if field[tail] == 47u8 {
+        .Some(trim_ascii_end(field[tail + 1u64..n]))
+    } else {
+        fail .InvalidCardSyntax { offset: card_offset }
+    }
+    (FitsStringView { inner, has_escaped_quotes: has_escaped }, comment)
+}
+
+/// Parse a FITS complex literal `(real, imag)` zero-alloc.
+priv fn parse_complex_value(val_raw: [u8], card_offset: u64) -> CardValue fails { FitsError } {
+    let n: u64 = val_raw.len()
+    if n < 5u64 || val_raw[0u64] != 40u8 || val_raw[n - 1u64] != 41u8 {
+        fail .InvalidComplex { offset: card_offset }
+    }
+    let inside: [u8] = val_raw[1u64..n - 1u64]
+    let comma: u64 = inside.len()
+    let i: u64 = 0u64
+    while i < inside.len() {
+        if inside[i] == 44u8 {
+            comma = i
+            break
+        }
+        i += 1u64
+    }
+    if comma >= inside.len() {
+        fail .InvalidComplex { offset: card_offset }
+    }
+    let re: f64 = parse_fits_f64(inside[0u64..comma], card_offset) catch {
+        FitsError.InvalidNumber { offset } => fail .InvalidComplex { offset },
+        _ => fail .InvalidComplex { offset: card_offset },
+    }
+    let im: f64 = parse_fits_f64(inside[comma + 1u64..inside.len()], card_offset) catch {
+        FitsError.InvalidNumber { offset } => fail .InvalidComplex { offset },
+        _ => fail .InvalidComplex { offset: card_offset },
+    }
+    .Complex { real: re, imag: im }
+}
+
+/// Parse the 70-byte value/comment field (bytes `10..80`) of a FITS value card.
+priv fn parse_value_and_comment(
+    field: [u8],
+    card_offset: u64,
+) -> (CardValue, Option<[u8]>) from { field } fails { FitsError } {
+    let n: u64 = field.len()
+    let start: u64 = 0u64
+    while start < n && field[start] == 0x20u8 {
+        start += 1u64
+    }
+    if start >= n {
+        return (.Undefined, .None)
+    }
+    let b0: u8 = field[start]
+    if b0 == 47u8 {
+        return (.Undefined, .Some(trim_ascii_end(field[start + 1u64..n])))
+    }
+    if b0 == 39u8 {
+        let (sv, cmt): (FitsStringView, Option<[u8]>) =
+            parse_quoted_string_and_comment(field, start, card_offset)?
+        return (.String(sv), cmt)
+    }
+    // Unquoted value: split at the first '/' if present.
+    let slash: u64 = n
+    let i: u64 = start
+    while i < n {
+        if field[i] == 47u8 {
+            slash = i
+            break
+        }
+        i += 1u64
+    }
+    let val_raw: [u8] = trim_ascii_end(field[start..slash])
+    let comment: Option<[u8]> = if slash < n {
+        .Some(trim_ascii_end(field[slash + 1u64..n]))
+    } else {
+        .None
+    }
+    let vn: u64 = val_raw.len()
+    if vn == 0u64 {
+        return (.Undefined, comment)
+    }
+    let v0: u8 = val_raw[0u64]
+    if vn == 1u64 && v0 == 84u8 {
+        return (.Logical(true), comment)
+    }
+    if vn == 1u64 && v0 == 70u8 {
+        return (.Logical(false), comment)
+    }
+    if v0 == 40u8 {
+        let cv: CardValue = parse_complex_value(val_raw, card_offset)?
+        return (cv, comment)
+    }
+    if (v0 >= 48u8 && v0 <= 57u8) || v0 == 43u8 || v0 == 45u8 || v0 == 46u8 {
+        if is_plain_int_token(val_raw) {
+            let parsed_int: Option<i64> = {
+                let v: i64 = std.num.parse_i64_bytes(val_raw) catch {
+                    std.Malformed { .. } | std.Overflow => return (.Float(parse_fits_f64(val_raw, card_offset)?), comment),
+                }
+                .Some(v)
+            }
+            if parsed_int is .Some(iv) {
+                return (.Int(iv), comment)
+            }
+        }
+        let fv: f64 = parse_fits_f64(val_raw, card_offset)?
+        return (.Float(fv), comment)
+    }
+    fail .InvalidCardSyntax { offset: card_offset }
+}
+
+/// Parse a single 80-byte FITS ASCII header card zero-alloc.
+pub fn parse_card(card80: [u8], offset: u64) -> CardView from { card80 } fails { FitsError } {
+    if card80.len() < FITS_CARD_SIZE {
+        fail .Truncated { needed: FITS_CARD_SIZE, available: card80.len() }
+    }
+    let raw: [u8] = card80[0u64..FITS_CARD_SIZE]
+    let kw: [u8] = trim_ascii(raw[0u64..8u64])
+
+    // Blank keyword (8 spaces) -> Blank or commentary text.
+    if kw.len() == 0u64 {
+        let text: [u8] = trim_ascii_end(raw[8u64..FITS_CARD_SIZE])
+        let kind: CardKind = if text.len() == 0u64 { .Blank } else { .Comment { text } }
+        return CardView { raw, offset, kind }
+    }
+
+    // Standard non-value keywords.
+    if slice_eq(kw, "END") && !(raw[8u64] == 61u8 && raw[9u64] == 32u8) {
+        return CardView { raw, offset, kind: .End }
+    }
+    if slice_eq(kw, "COMMENT") && !(raw[8u64] == 61u8 && raw[9u64] == 32u8) {
+        let text: [u8] = trim_ascii_end(raw[8u64..FITS_CARD_SIZE])
+        return CardView { raw, offset, kind: .Comment { text } }
+    }
+    if slice_eq(kw, "HISTORY") && !(raw[8u64] == 61u8 && raw[9u64] == 32u8) {
+        let text: [u8] = trim_ascii_end(raw[8u64..FITS_CARD_SIZE])
+        return CardView { raw, offset, kind: .History { text } }
+    }
+    if slice_eq(kw, "CONTINUE") && raw[8u64] == 32u8 && raw[9u64] == 32u8 {
+        let tail: [u8] = raw[8u64..FITS_CARD_SIZE]
+        let s: u64 = 0u64
+        while s < tail.len() && tail[s] == 32u8 {
+            s += 1u64
+        }
+        if s < tail.len() && tail[s] == 39u8 {
+            let (sv, cmt): (FitsStringView, Option<[u8]>) =
+                parse_quoted_string_and_comment(tail, s, offset)?
+            return CardView { raw, offset, kind: .Continue { value: sv, comment: cmt } }
+        }
+        let text: [u8] = trim_ascii_end(tail)
+        return CardView { raw, offset, kind: .Comment { text } }
+    }
+
+    // Value keyword card requires "= " in bytes 8..10 (1-based columns 9–10).
+    if raw[8u64] == 61u8 && raw[9u64] == 32u8 {
+        let (val, cmt): (CardValue, Option<[u8]>) =
+            parse_value_and_comment(raw[10u64..FITS_CARD_SIZE], offset)?
+        return CardView {
+            raw,
+            offset,
+            kind: .Value { keyword: kw, value: val, comment: cmt },
+        }
+    }
+
+    CardView { raw, offset, kind: .Undefined { raw } }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Card Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over every 80-byte card in an HDU header up to and including `END`.
+@derive(Copy)
+pub struct CardIter {
+    priv header_bytes: [u8]
+    priv pos: u64
+    priv done: bool
+}
+
+/// Advance to the next parsed `CardView`, stopping after yielding `CardKind.End`.
+@inline(always)
+pub fn CardIter.next(mut it: CardIter) -> Option<CardView> from { it } fails { FitsError } {
+    if it.done || it.pos + FITS_CARD_SIZE > it.header_bytes.len() {
+        return .None
+    }
+    let at: u64 = it.pos
+    let card: CardView = parse_card(it.header_bytes[at..at + FITS_CARD_SIZE], at)?
+    it.pos = at + FITS_CARD_SIZE
+    if card.kind is .End {
+        it.done = true
+    }
+    .Some(card)
+}
+
+/// Number of cards remaining in the padded header block (upper bound before `END`).
+@inline(always)
+pub fn CardIter.remaining_slots(it: CardIter) -> u64 {
+    if it.done || it.pos >= it.header_bytes.len() {
+        0u64
+    } else {
+        (it.header_bytes.len() - it.pos) / FITS_CARD_SIZE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HeaderView (Zero-Alloc Structural Metadata + Keyword Lookups)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of a validated FITS HDU header block (always a multiple of 2,880 bytes).
+@derive(Copy)
+pub struct HeaderView {
+    /// Complete 2,880-byte-aligned header bytes of this HDU (including `END` and trailing blanks).
+    pub raw: [u8]
+    /// Detected HDU kind (`Primary`, `Image`, `BinTable`, `AsciiTable`).
+    pub kind: HduKind
+    /// Declared `BITPIX` pixel/element width.
+    pub bitpix: Bitpix
+    /// Number of axes (`NAXIS`, `0..=999`).
+    pub naxis: u32
+    /// First `min(naxis, 8)` axis lengths (`NAXIS1..=NAXIS8`, 0-indexed).
+    pub naxes: [u64; 8]
+    /// `PCOUNT` parameter/heap byte count (`0` default for Primary/Image).
+    pub pcount: u64
+    /// `GCOUNT` group count (`1` default for Primary/Image).
+    pub gcount: u64
+    /// `BSCALE` linear scaling factor (`1.0` default).
+    pub bscale: f64
+    /// `BZERO` linear scaling offset (`0.0` default).
+    pub bzero: f64
+    /// True if `BSCALE` was explicitly declared in the header.
+    pub has_bscale: bool
+    /// True if `BZERO` was explicitly declared in the header.
+    pub has_bzero: bool
+    /// Number of table columns (`TFIELDS`) for `BinTable` / `AsciiTable` (`0` for images).
+    pub tfields: u32
+    /// Byte offset from the start of the main table to the heap (`THEAP`, default `NAXIS1 * NAXIS2`).
+    pub theap: u64
+    /// True if `THEAP` was explicitly declared in the header.
+    pub has_theap: bool
+    /// True if `EXTEND = T` was declared (typically in the Primary HDU).
+    pub extend: bool
+    /// Total pixel count for Primary/Image (`0` when `NAXIS == 0`).
+    pub num_pixels: u64
+    /// Exact unpadded byte size of the HDU's data unit.
+    pub data_byte_len: u64
+    /// 2,880-byte-aligned byte size of the HDU's data unit.
+    pub padded_data_len: u64
+    /// Number of 80-byte cards parsed up to and including `END`.
+    pub card_count: u64
+}
+
+/// Stream every 80-byte card of this header up to and including `END` with 0 heap allocations.
+@inline(always)
+pub fn HeaderView.cards(h: HeaderView) -> CardIter from { h } {
+    CardIter {
+        header_bytes: h.raw,
+        pos: 0u64,
+        done: false,
+    }
+}
+
+/// Return axis length for 0-based axis index (`0` = `NAXIS1`, `1` = `NAXIS2`, ...).
+/// Supports inline `0..8` in O(1) and higher axes via header lookup.
+pub fn HeaderView.axis_len(h: HeaderView, axis_0based: u32) -> u64 fails { FitsError } {
+    if axis_0based >= h.naxis {
+        fail .IndexOutOfBounds { index: axis_0based.to_u64(), len: h.naxis.to_u64() }
+    }
+    if axis_0based.to_u64() < FITS_MAX_INLINE_AXES {
+        return h.naxes[axis_0based.to_u64()]
+    }
+    let target: u32 = axis_0based + 1u32
+    let it: CardIter = h.cards()
+    let found: Option<u64> = .None
+    loop {
+        let .Some(card) = it.next()? else { break }
+        if card.kind is .Value { keyword, value: .Int(v), .. } {
+            if match_indexed_keyword(keyword, "NAXIS") is .Some(n) && n == target {
+                if v < 0i64 {
+                    fail .InvalidNaxis { value: v }
+                }
+                found = .Some(v.to_u64())
+            }
+        }
+    }
+    match found {
+        .Some(v) => v,
+        .None => fail .MissingRequiredKeyword { code: REQ_KW_NAXIS_N },
+    }
+}
+
+/// True if `BSCALE != 1.0` or `BZERO != 0.0`.
+@inline(always)
+pub fn HeaderView.has_scaling(h: HeaderView) -> bool {
+    h.bscale != 1.0f64 || h.bzero != 0.0f64
+}
+
+/// Find the last value card matching `keyword` (FITS / `fitsrs` last-value-wins convention).
+pub fn HeaderView.find_card(h: HeaderView, target_kw: [u8]) -> Option<CardView> from { h } fails { FitsError } {
+    let pos: u64 = 0u64
+    let n: u64 = h.raw.len()
+    let found_off: Option<u64> = .None
+    while pos + FITS_CARD_SIZE <= n {
+        let card: CardView = parse_card(h.raw[pos..pos + FITS_CARD_SIZE], pos)?
+        if card.kind is .End {
+            break
+        }
+        if card.kind is .Value { keyword, .. } && slice_eq(keyword, target_kw) {
+            found_off = .Some(pos)
+        }
+        pos += FITS_CARD_SIZE
+    }
+    match found_off {
+        .Some(at) => .Some(parse_card(h.raw[at..at + FITS_CARD_SIZE], at)?),
+        .None => .None,
+    }
+}
+
+/// Lookup a `Logical` keyword value zero-alloc.
+pub fn HeaderView.get_logical(h: HeaderView, target_kw: [u8]) -> Option<bool> fails { FitsError } {
+    if h.find_card(target_kw)? is .Some(card) {
+        if card.kind is .Value { value: .Logical(b), .. } {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+/// Lookup an `Int` keyword value zero-alloc.
+pub fn HeaderView.get_int(h: HeaderView, target_kw: [u8]) -> Option<i64> fails { FitsError } {
+    if h.find_card(target_kw)? is .Some(card) {
+        if card.kind is .Value { value: .Int(v), .. } {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// Lookup a numeric keyword value (`Float` or widened `Int`) as `f64` zero-alloc.
+pub fn HeaderView.get_float(h: HeaderView, target_kw: [u8]) -> Option<f64> fails { FitsError } {
+    if h.find_card(target_kw)? is .Some(card) {
+        if card.kind is .Value { value, .. } {
+            match value {
+                .Float(f) => return .Some(f),
+                .Int(i) => return .Some(i.to_f64()),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+/// Lookup a single-card `String` keyword value zero-alloc (does not splice `CONTINUE` cards).
+pub fn HeaderView.get_string_raw(h: HeaderView, target_kw: [u8]) -> Option<FitsStringView> from { h } fails { FitsError } {
+    if h.find_card(target_kw)? is .Some(card) {
+        if card.kind is .Value { value: .String(sv), .. } {
+            return .Some(sv)
+        }
+    }
+    .None
+}
+
+/// Lookup a `Complex` keyword value `(real, imag)` zero-alloc.
+pub fn HeaderView.get_complex(h: HeaderView, target_kw: [u8]) -> Option<(f64, f64)> fails { FitsError } {
+    if h.find_card(target_kw)? is .Some(card) {
+        if card.kind is .Value { value: .Complex { real, imag }, .. } {
+            return .Some((real, imag))
+        }
+    }
+    .None
+}
+
+/// Zero-allocation lookup of a string keyword resolving `''` escapes AND OGIP/FITS 4.0
+/// `CONTINUE` long-string continuation cards directly into `dst`.
+/// Returns `.None` if keyword is absent or not a string; `.Some(bytes_written)` otherwise.
+pub fn HeaderView.get_long_string_into(
+    h: HeaderView,
+    target_kw: [u8],
+    mut dst: [u8],
+) -> Option<u64> fails { FitsError } {
+    let .Some(card) = h.find_card(target_kw)? else { return .None }
+    let .Value { value: .String(first_sv), .. } = card.kind else { return .None }
+
+    let out_len: u64 = first_sv.write_decoded_into(mut dst)?
+    let continued: bool = first_sv.is_continued()
+    let pos: u64 = card.offset + FITS_CARD_SIZE
+
+    while continued && pos + FITS_CARD_SIZE <= h.raw.len() {
+        let next_card: CardView = parse_card(h.raw[pos..pos + FITS_CARD_SIZE], pos)?
+        let .Continue { value: cv, .. } = next_card.kind else { break }
+        // Strip the trailing '&' of the preceding segment (FITS 4.0 §4.2.1.2).
+        if out_len > 0u64 {
+            out_len -= 1u64
+        }
+        let c_len: u64 = cv.decoded_len()
+        let is_empty_or_space: bool =
+            c_len == 0u64 || (!cv.has_escaped_quotes && cv.inner.len() == 1u64 && cv.inner[0u64] == 32u8)
+        if is_empty_or_space {
+            // Trim trailing spaces preceding the '&' when the continuation is blank.
+            while out_len > 0u64 && dst[out_len - 1u64] == 32u8 {
+                out_len -= 1u64
+            }
+            continued = false
+        } else {
+            let wrote: u64 = cv.write_decoded_at(mut dst, out_len)?
+            out_len += wrote
+            continued = cv.is_continued()
+        }
+        pos += FITS_CARD_SIZE
+    }
+    .Some(out_len)
+}
+
+/// Lookup a string keyword resolving `''` escapes AND OGIP/FITS 4.0 `CONTINUE` continuations
+/// into an owned `str`.
+pub fn HeaderView.get_string(h: HeaderView, target_kw: [u8]) -> Option<str> fails { FitsError } {
+    let .Some(card) = h.find_card(target_kw)? else { return .None }
+    let .Value { value: .String(first_sv), .. } = card.kind else { return .None }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(first_sv.decoded_len())
+    append_fits_string_decoded(mut out, first_sv)
+    let continued: bool = first_sv.is_continued()
+    let pos: u64 = card.offset + FITS_CARD_SIZE
+
+    while continued && pos + FITS_CARD_SIZE <= h.raw.len() {
+        let next_card: CardView = parse_card(h.raw[pos..pos + FITS_CARD_SIZE], pos)?
+        let .Continue { value: cv, .. } = next_card.kind else { break }
+        if out.len() > 0u64 {
+            out.truncate(out.len() - 1u64)
+        }
+        let c_len: u64 = cv.decoded_len()
+        let is_empty_or_space: bool =
+            c_len == 0u64 || (!cv.has_escaped_quotes && cv.inner.len() == 1u64 && cv.inner[0u64] == 32u8)
+        if is_empty_or_space {
+            let v: [u8] = out.view_of()
+            let end: u64 = v.len()
+            while end > 0u64 && v[end - 1u64] == 32u8 {
+                end -= 1u64
+            }
+            out.truncate(end)
+            continued = false
+        } else {
+            append_fits_string_decoded(mut out, cv)
+            continued = cv.is_continued()
+        }
+        pos += FITS_CARD_SIZE
+    }
+    .Some(std.bytes.to_str(out.view_of()) ?? "")
+}
+
+priv fn append_fits_string_decoded(mut out: std.bytes.Bytes, s: FitsStringView) {
+    let n: u64 = s.inner.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.inner[i]
+        if b >= 0x20u8 && b <= 0x7Eu8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(63u8)
+        }
+        if b == 39u8 && i + 1u64 < n && s.inner[i + 1u64] == 39u8 {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Format an indexed keyword like `"TFORM"` + `12` into a stack `[u8; 8]` buffer (zero-alloc).
+priv fn format_indexed_kw(prefix: [u8], col_1based: u32, mut buf: [u8; 8]) -> Option<u64> {
+    if col_1based == 0u32 || col_1based > 999u32 {
+        return .None
+    }
+    let pn: u64 = prefix.len()
+    let digits: u64 = if col_1based >= 100u32 { 3u64 } else if col_1based >= 10u32 { 2u64 } else { 1u64 }
+    if pn + digits > 8u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < pn {
+        buf[i] = prefix[i]
+        i += 1u64
+    }
+    let v: u32 = col_1based
+    let pos: u64 = pn + digits
+    while v > 0u32 {
+        pos -= 1u64
+        buf[pos] = 48u8 + (v % 10u32).to_u8()
+        v /= 10u32
+    }
+    .Some(pn + digits)
+}
+
+/// Zero-alloc lookup of an indexed string keyword (`TFORMn`, `TTYPEn`, `TUNITn`).
+priv fn find_indexed_string(
+    h: HeaderView,
+    prefix: [u8],
+    col_1based: u32,
+) -> Option<FitsStringView> from { h } fails { FitsError } {
+    if col_1based == 0u32 || col_1based > 999u32 {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let n: u64 = h.raw.len()
+    let found_off: Option<u64> = .None
+    while pos + FITS_CARD_SIZE <= n {
+        let card: CardView = parse_card(h.raw[pos..pos + FITS_CARD_SIZE], pos)?
+        if card.kind is .End {
+            break
+        }
+        if card.kind is .Value { keyword, .. } {
+            if match_indexed_keyword(keyword, prefix) is .Some(k) && k == col_1based {
+                found_off = .Some(pos)
+            }
+        }
+        pos += FITS_CARD_SIZE
+    }
+    let .Some(at) = found_off else { return .None }
+    let card: CardView = parse_card(h.raw[at..at + FITS_CARD_SIZE], at)?
+    if card.kind is .Value { value: .String(sv), .. } {
+        return .Some(sv)
+    }
+    .None
+}
+
+/// Lookup `TFORMn` (1-based column index) zero-alloc.
+pub fn HeaderView.tform(h: HeaderView, col_1based: u32) -> Option<FitsStringView> from { h } fails { FitsError } {
+    find_indexed_string(h, "TFORM", col_1based)?
+}
+
+/// Lookup `TTYPEn` (1-based column index) zero-alloc.
+pub fn HeaderView.ttype(h: HeaderView, col_1based: u32) -> Option<FitsStringView> from { h } fails { FitsError } {
+    find_indexed_string(h, "TTYPE", col_1based)?
+}
+
+/// Lookup `TUNITn` (1-based column index) zero-alloc.
+pub fn HeaderView.tunit(h: HeaderView, col_1based: u32) -> Option<FitsStringView> from { h } fails { FitsError } {
+    find_indexed_string(h, "TUNIT", col_1based)?
+}
+
+/// Lookup `TBCOLn` (1-based ASCII table column index) zero-alloc.
+pub fn HeaderView.tbcol(h: HeaderView, col_1based: u32) -> Option<u64> fails { FitsError } {
+    if col_1based == 0u32 || col_1based > 999u32 {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let n: u64 = h.raw.len()
+    let found: Option<i64> = .None
+    while pos + FITS_CARD_SIZE <= n {
+        let card: CardView = parse_card(h.raw[pos..pos + FITS_CARD_SIZE], pos)?
+        if card.kind is .End {
+            break
+        }
+        if card.kind is .Value { keyword, value: .Int(iv), .. } {
+            if match_indexed_keyword(keyword, "TBCOL") is .Some(k) && k == col_1based {
+                found = .Some(iv)
+            }
+        }
+        pos += FITS_CARD_SIZE
+    }
+    let .Some(v) = found else { return .None }
+    if v <= 0i64 {
+        fail .InvalidTbcol { field: col_1based }
+    }
+    .Some(v.to_u64())
+}
+
+/// Lookup the 16-character `CHECKSUM` string keyword zero-alloc.
+pub fn HeaderView.checksum(h: HeaderView) -> Option<FitsStringView> from { h } fails { FitsError } {
+    h.get_string_raw("CHECKSUM")?
+}
+
+/// Lookup and parse the unsigned 32-bit `DATASUM` keyword zero-alloc.
+pub fn HeaderView.datasum(h: HeaderView) -> Option<u32> fails { FitsError } {
+    let .Some(card) = h.find_card("DATASUM")? else { return .None }
+    let .Value { value, .. } = card.kind else { return .None }
+    match value {
+        .String(sv) => {
+            if sv.has_escaped_quotes {
+                return .None
+            }
+            let trimmed: [u8] = trim_ascii(sv.inner)
+            let .Some(v) = parse_u64_digits(trimmed) else { return .None }
+            if v > std.u32.MAX.to_u64() {
+                return .None
+            }
+            .Some(v.to_u32())
+        }
+        .Int(iv) => {
+            if iv < 0i64 || iv.to_u64() > std.u32.MAX.to_u64() {
+                return .None
+            }
+            .Some(iv.to_u32())
+        }
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HDU View, FitsView & HduIter (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of one FITS Header and Data Unit (HDU).
+@derive(Copy)
+pub struct HduView {
+    /// 0-based HDU index (`0` = Primary HDU, `1+` = Extension HDUs).
+    pub index: u64
+    /// Byte offset of this HDU's header block inside the FITS buffer.
+    pub header_offset: u64
+    /// Byte offset of this HDU's data unit inside the FITS buffer.
+    pub data_offset: u64
+    /// Validated header view with extracted structural metadata.
+    pub header: HeaderView
+    /// Exact unpadded data unit bytes (`header.data_byte_len` bytes).
+    pub data: [u8]
+    /// 2,880-byte-padded data unit slice (used for `DATASUM`/`CHECKSUM` verification).
+    pub data_padded: [u8]
+}
+
+/// Zero-copy view over a complete FITS 4.0 file buffer.
+@derive(Copy)
+pub struct FitsView {
+    priv bytes: [u8]
+    priv primary_hdu: HduView
+    priv next_offset: u64
+}
+
+/// Zero-allocation iterator streaming the Primary HDU and all Extension HDUs in order.
+@derive(Copy)
+pub struct HduIter {
+    priv bytes: [u8]
+    priv offset: u64
+    priv index: u64
+    priv done: bool
+}
+
+/// Parse one HDU starting at `header_offset` in `file`, returning `(HduView, next_hdu_offset)`.
+priv fn parse_hdu_at(
+    file: [u8],
+    header_offset: u64,
+    hdu_index: u64,
+) -> (HduView, u64) from { file } fails { FitsError } {
+    let file_len: u64 = file.len()
+    if header_offset >= file_len || file_len - header_offset < FITS_CARD_SIZE {
+        fail .Truncated { needed: FITS_CARD_SIZE, available: file_len - header_offset }
+    }
+
+    let is_primary: bool = hdu_index == 0u64
+    let first_card: CardView = parse_card(file[header_offset..header_offset + FITS_CARD_SIZE], header_offset)?
+
+    let kind: HduKind = if is_primary {
+        let .Value { keyword, value, .. } = first_card.kind else { fail .MissingSimple }
+        if !slice_eq(keyword, "SIMPLE") {
+            fail .MissingSimple
+        }
+        let .Logical(is_simple) = value else { fail .InvalidSimpleValue }
+        if !is_simple {
+            fail .InvalidSimpleValue
+        }
+        .Primary
+    } else {
+        let .Value { keyword, value, .. } = first_card.kind else { fail .MissingXtension }
+        if !slice_eq(keyword, "XTENSION") {
+            fail .MissingXtension
+        }
+        let .String(sv) = value else { fail .UnsupportedXtension }
+        if sv.eq_bytes("IMAGE") || sv.eq_bytes("IUEIMAGE") {
+            .Image
+        } else if sv.eq_bytes("BINTABLE") {
+            .BinTable
+        } else if sv.eq_bytes("TABLE") {
+            .AsciiTable
+        } else {
+            fail .UnsupportedXtension
+        }
+    }
+
+    // Scan remaining cards up to `END` extracting all structural keywords in one pass.
+    let has_bitpix: bool = false
+    let bitpix: Bitpix = .U8
+    let has_naxis: bool = false
+    let naxis: u32 = 0u32
+    let naxes: [u64; 8] = [0u64; 8]
+    let seen_axes_mask: u8 = 0u8
+    let extra_axes_prod: u64 = 1u64
+    let extra_axes_seen: u32 = 0u32
+
+    let has_pcount: bool = false
+    let pcount: u64 = 0u64
+    let has_gcount: bool = false
+    let gcount: u64 = 1u64
+    let has_bscale: bool = false
+    let bscale: f64 = 1.0f64
+    let has_bzero: bool = false
+    let bzero: f64 = 0.0f64
+    let has_tfields: bool = false
+    let tfields: u32 = 0u32
+    let has_theap: bool = false
+    let theap: u64 = 0u64
+    let extend: bool = false
+
+    let pos: u64 = header_offset + FITS_CARD_SIZE
+    let card_count: u64 = 1u64
+    let found_end: bool = false
+
+    while pos + FITS_CARD_SIZE <= file_len {
+        let card: CardView = parse_card(file[pos..pos + FITS_CARD_SIZE], pos)?
+        card_count += 1u64
+        pos += FITS_CARD_SIZE
+
+        if card.kind is .End {
+            found_end = true
+            break
+        }
+        if card.kind is .Value { keyword, value, .. } {
+            if slice_eq(keyword, "BITPIX") {
+                let .Int(iv) = value else { fail .InvalidBitpix { value: 0i64 } }
+                bitpix = Bitpix.from_i64(iv)?
+                has_bitpix = true
+            } else if slice_eq(keyword, "NAXIS") {
+                let .Int(iv) = value else { fail .InvalidNaxis { value: -1i64 } }
+                if iv < 0i64 || iv > 999i64 {
+                    fail .InvalidNaxis { value: iv }
+                }
+                naxis = iv.to_u32()
+                has_naxis = true
+            } else if slice_eq(keyword, "PCOUNT") {
+                let .Int(iv) = value else { fail .InvalidTableHeader }
+                if iv < 0i64 {
+                    fail .InvalidTableHeader
+                }
+                pcount = iv.to_u64()
+                has_pcount = true
+            } else if slice_eq(keyword, "GCOUNT") {
+                let .Int(iv) = value else { fail .InvalidTableHeader }
+                if iv < 1i64 {
+                    fail .InvalidTableHeader
+                }
+                gcount = iv.to_u64()
+                has_gcount = true
+            } else if slice_eq(keyword, "BSCALE") {
+                match value {
+                    .Float(fv) => { bscale = fv; has_bscale = true }
+                    .Int(iv) => { bscale = iv.to_f64(); has_bscale = true }
+                    _ => ()
+                }
+            } else if slice_eq(keyword, "BZERO") {
+                match value {
+                    .Float(fv) => { bzero = fv; has_bzero = true }
+                    .Int(iv) => { bzero = iv.to_f64(); has_bzero = true }
+                    _ => ()
+                }
+            } else if slice_eq(keyword, "TFIELDS") {
+                let .Int(iv) = value else { fail .InvalidTableHeader }
+                if iv < 0i64 || iv > 999i64 {
+                    fail .InvalidTableHeader
+                }
+                tfields = iv.to_u32()
+                has_tfields = true
+            } else if slice_eq(keyword, "THEAP") {
+                let .Int(iv) = value else { fail .InvalidTableHeader }
+                if iv < 0i64 {
+                    fail .InvalidTableHeader
+                }
+                theap = iv.to_u64()
+                has_theap = true
+            } else if slice_eq(keyword, "EXTEND") {
+                if value is .Logical(lv) {
+                    extend = lv
+                }
+            } else if match_indexed_keyword(keyword, "NAXIS") is .Some(ax1) {
+                let .Int(iv) = value else { fail .InvalidNaxis { value: -1i64 } }
+                if iv < 0i64 {
+                    fail .InvalidNaxis { value: iv }
+                }
+                let ax0: u64 = (ax1 - 1u32).to_u64()
+                if ax0 < FITS_MAX_INLINE_AXES {
+                    naxes[ax0] = iv.to_u64()
+                    seen_axes_mask = seen_axes_mask | (1u8 << ax0.to_u8())
+                } else {
+                    extra_axes_prod = checked_mul_u64(extra_axes_prod, iv.to_u64())?
+                    extra_axes_seen += 1u32
+                }
+            }
+        }
+    }
+
+    if !found_end {
+        fail .MissingEndCard
+    }
+    if !has_bitpix {
+        fail .MissingRequiredKeyword { code: REQ_KW_BITPIX }
+    }
+    if !has_naxis {
+        fail .MissingRequiredKeyword { code: REQ_KW_NAXIS }
+    }
+
+    let raw_header_bytes: u64 = card_count * FITS_CARD_SIZE
+    let padded_header_len: u64 = align_up_2880(raw_header_bytes)?
+    let data_offset: u64 = checked_add_u64(header_offset, padded_header_len)?
+    if data_offset > file_len {
+        fail .Truncated { needed: data_offset, available: file_len }
+    }
+
+    // Verify every required NAXIS1..NAXISn was seen.
+    let inline_check: u64 = if naxis.to_u64() < FITS_MAX_INLINE_AXES { naxis.to_u64() } else { FITS_MAX_INLINE_AXES }
+    let ai: u64 = 0u64
+    while ai < inline_check {
+        if (seen_axes_mask & (1u8 << ai.to_u8())) == 0u8 {
+            fail .MissingRequiredKeyword { code: REQ_KW_NAXIS_N }
+        }
+        ai += 1u64
+    }
+    if naxis.to_u64() > FITS_MAX_INLINE_AXES {
+        let needed_extra: u32 = naxis - FITS_MAX_INLINE_AXES.to_u32()
+        if extra_axes_seen < needed_extra {
+            fail .MissingRequiredKeyword { code: REQ_KW_NAXIS_N }
+        }
+    }
+
+    // Validate HDU-specific mandatory rules and compute exact data unit byte size.
+    let num_pixels: u64 = 0u64
+    let data_byte_len: u64 = 0u64
+    let resolved_theap: u64 = 0u64
+
+    match kind {
+        .Primary | .Image => {
+            if naxis == 0u32 {
+                num_pixels = 0u64
+            } else {
+                let prod: u64 = 1u64
+                let k: u64 = 0u64
+                while k < inline_check {
+                    prod = checked_mul_u64(prod, naxes[k])?
+                    k += 1u64
+                }
+                if naxis.to_u64() > FITS_MAX_INLINE_AXES {
+                    prod = checked_mul_u64(prod, extra_axes_prod)?
+                }
+                num_pixels = prod
+            }
+            let total_elems: u64 = checked_mul_u64(gcount, checked_add_u64(pcount, num_pixels)?)?
+            data_byte_len = checked_mul_u64(bitpix.byte_size(), total_elems)?
+        }
+        .BinTable => {
+            if bitpix != .U8 || naxis != 2u32 {
+                fail .InvalidTableHeader
+            }
+            if !has_pcount {
+                fail .MissingRequiredKeyword { code: REQ_KW_PCOUNT }
+            }
+            if !has_gcount {
+                fail .MissingRequiredKeyword { code: REQ_KW_GCOUNT }
+            }
+            if gcount != 1u64 {
+                fail .InvalidTableHeader
+            }
+            if !has_tfields {
+                fail .MissingRequiredKeyword { code: REQ_KW_TFIELDS }
+            }
+            let main_len: u64 = checked_mul_u64(naxes[0u64], naxes[1u64])?
+            data_byte_len = checked_add_u64(main_len, pcount)?
+            resolved_theap = if has_theap { theap } else { main_len }
+            if resolved_theap < main_len || resolved_theap > data_byte_len {
+                fail .InvalidTableHeader
+            }
+        }
+        .AsciiTable => {
+            if bitpix != .U8 || naxis != 2u32 {
+                fail .InvalidTableHeader
+            }
+            if !has_pcount {
+                fail .MissingRequiredKeyword { code: REQ_KW_PCOUNT }
+            }
+            if !has_gcount {
+                fail .MissingRequiredKeyword { code: REQ_KW_GCOUNT }
+            }
+            if pcount != 0u64 || gcount != 1u64 {
+                fail .InvalidTableHeader
+            }
+            if !has_tfields {
+                fail .MissingRequiredKeyword { code: REQ_KW_TFIELDS }
+            }
+            data_byte_len = checked_mul_u64(naxes[0u64], naxes[1u64])?
+        }
+    }
+
+    let data_end: u64 = checked_add_u64(data_offset, data_byte_len)?
+    if data_end > file_len {
+        fail .DataOutOfBounds {
+            offset: data_offset,
+            length: data_byte_len,
+            available: file_len - data_offset,
+        }
+    }
+
+    let padded_data_len: u64 = align_up_2880(data_byte_len)?
+    let padded_end_candidate: u64 = checked_add_u64(data_offset, padded_data_len)?
+    let next_offset: u64 = if padded_end_candidate <= file_len {
+        padded_end_candidate
+    } else {
+        // Tolerate unpadded trailing bytes on the final HDU (matches NASA/fitsrs real-world files).
+        file_len
+    }
+
+    let hdr: HeaderView = HeaderView {
+        raw: file[header_offset..data_offset],
+        kind,
+        bitpix,
+        naxis,
+        naxes,
+        pcount,
+        gcount,
+        bscale,
+        bzero,
+        has_bscale,
+        has_bzero,
+        tfields,
+        theap: resolved_theap,
+        has_theap,
+        extend,
+        num_pixels,
+        data_byte_len,
+        padded_data_len,
+        card_count,
+    }
+    let hdu: HduView = HduView {
+        index: hdu_index,
+        header_offset,
+        data_offset,
+        header: hdr,
+        data: file[data_offset..data_end],
+        data_padded: file[data_offset..next_offset],
+    }
+    (hdu, next_offset)
+}
+
+/// Parse and validate the Primary HDU of a FITS 4.0 buffer with 0 heap allocations.
+pub fn FitsView.parse(data: [u8]) -> FitsView from { data } fails { FitsError } {
+    let (primary_hdu, next_offset): (HduView, u64) = parse_hdu_at(data, 0u64, 0u64)?
+    FitsView {
+        bytes: data,
+        primary_hdu,
+        next_offset,
+    }
+}
+
+/// Return the already-validated Primary HDU (`index == 0`).
+@inline(always)
+pub fn FitsView.primary(v: FitsView) -> HduView from { v } {
+    v.primary_hdu
+}
+
+/// Stream every HDU (`Primary` followed by all Extension HDUs) with 0 heap allocations.
+@inline(always)
+pub fn FitsView.hdus(v: FitsView) -> HduIter from { v } {
+    HduIter {
+        bytes: v.bytes,
+        offset: 0u64,
+        index: 0u64,
+        done: false,
+    }
+}
+
+/// Count all HDUs in the file (validating each extension header zero-alloc).
+pub fn FitsView.hdu_count(v: FitsView) -> u64 fails { FitsError } {
+    let it: HduIter = v.hdus()
+    let count: u64 = 0u64
+    loop {
+        let .Some(_) = it.next()? else { break }
+        count += 1u64
+    }
+    count
+}
+
+/// Random-access lookup of HDU `target_index` (`0` = Primary) with 0 heap allocations.
+pub fn FitsView.get_hdu(v: FitsView, target_index: u64) -> Option<HduView> from { v } fails { FitsError } {
+    if target_index == 0u64 {
+        return .Some(v.primary_hdu)
+    }
+    let offset: u64 = v.next_offset
+    let index: u64 = 1u64
+    while offset < v.bytes.len() {
+        let (hdu, next_off): (HduView, u64) = parse_hdu_at(v.bytes, offset, index)?
+        if index == target_index {
+            return .Some(hdu)
+        }
+        offset = next_off
+        index += 1u64
+    }
+    .None
+}
+
+/// Advance to the next HDU in the FITS file. Returns `.None` cleanly at EOF.
+@inline(always)
+pub fn HduIter.next(mut it: HduIter) -> Option<HduView> from { it } fails { FitsError } {
+    if it.done || it.offset >= it.bytes.len() {
+        it.done = true
+        return .None
+    }
+    let (hdu, next_off): (HduView, u64) = parse_hdu_at(it.bytes, it.offset, it.index)?
+    it.offset = next_off
+    it.index += 1u64
+    .Some(hdu)
+}
